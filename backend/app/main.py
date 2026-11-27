@@ -439,19 +439,19 @@ def add_repository(request: RepositoryRequest, access: Access = Depends(authenti
         }
 
     try:
-        git_repository = Repo(str(repository_path))
+        with Repo(str(repository_path)) as git_repository:
 
-        if git_repository.bare:
-            return {
-                "status": "error",
-                "message": "Bare Git repositories are not supported."
-            }
+            if git_repository.bare:
+                return {
+                    "status": "error",
+                    "message": "Bare Git repositories are not supported."
+                }
 
-        branch = (
-            git_repository.active_branch.name
-            if not git_repository.head.is_detached
-            else "Detached HEAD"
-        )
+            branch = (
+                git_repository.active_branch.name
+                if not git_repository.head.is_detached
+                else "Detached HEAD"
+            )
 
     except Exception:
         return {

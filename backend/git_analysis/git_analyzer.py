@@ -1,5 +1,6 @@
 from pathlib import Path
 from difflib import SequenceMatcher
+from contextlib import contextmanager
 from git import Repo
 from git.exc import BadName, BadObject, GitCommandError, InvalidGitRepositoryError, NoSuchPathError
 from timing import timed
@@ -9,6 +10,7 @@ class NotGitRepositoryError(ValueError):
     pass
 
 
+@contextmanager
 def _open_repository(repository_path):
     root = Path(repository_path).expanduser().resolve()
     if not root.exists() or not root.is_dir():
@@ -19,11 +21,12 @@ def _open_repository(repository_path):
     except (InvalidGitRepositoryError, NoSuchPathError) as error:
         raise NotGitRepositoryError(f"Not a Git repository: {root}") from error
 
-    if repo.bare or repo.working_tree_dir is None:
-        raise ValueError("Bare Git repositories are not supported.")
-    if Path(repo.working_tree_dir).resolve() != root:
-        raise ValueError("The path must be the Git repository root.")
-    return repo, root
+    with repo:
+        if repo.bare or repo.working_tree_dir is None:
+            raise ValueError("Bare Git repositories are not supported.")
+        if Path(repo.working_tree_dir).resolve() != root:
+            raise ValueError("The path must be the Git repository root.")
+        yield repo, root
 
 
 def _parse_name_status(output):
@@ -241,7 +244,11 @@ def get_java_file_changes(
     if base_commit is not None and mode != "commits":
         raise ValueError("base_commit can only be used in commits mode.")
 
-    repo, root = _open_repository(repository_path)
+    with _open_repository(repository_path) as (repo, root):
+        return _collect_java_file_changes(repo, root, mode, base_commit)
+
+
+def _collect_java_file_changes(repo, root, mode, base_commit):
     has_head = repo.head.is_valid()
 
     if mode == "working_tree":
@@ -370,6 +377,7 @@ def get_java_file_changes(
         })
 
     return {
+        # The context manager closes cached Git processes before this result is returned.
         "repository": repo,
         "root": root,
         "mode": mode,
@@ -384,8 +392,11 @@ def get_java_file_changes(
 
 
 def analyze_git_repository(repository_path: str):
-    repo = Repo(repository_path)
+    with Repo(repository_path) as repo:
+        return _analyze_git_repository(repo)
 
+
+def _analyze_git_repository(repo):
     if repo.bare:
         raise ValueError("Repository is bare and has no working tree.")
 
@@ -453,9 +464,9 @@ def analyze_git_repository(repository_path: str):
 
 
 def get_file_from_commit(repository_path, commit_hash, file_path):
-    repo = Repo(repository_path)
-    commit = repo.commit(commit_hash)
+    with Repo(repository_path) as repo:
+        commit = repo.commit(commit_hash)
 
-    file_content = commit.tree / file_path
+        file_content = commit.tree / file_path
 
-    return file_content.data_stream.read()
+        return file_content.data_stream.read()

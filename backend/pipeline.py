@@ -32,9 +32,11 @@ import os
 
 
 def run_pipeline(repository_path: str):
+    with Repo(repository_path) as repository:
+        return _run_pipeline(repository_path, repository)
 
-    repository = Repo(repository_path)
 
+def _run_pipeline(repository_path, repository):
     commits = list(repository.iter_commits())
 
     if len(commits) < 2:

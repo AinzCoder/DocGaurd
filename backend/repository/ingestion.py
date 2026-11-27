@@ -58,6 +58,15 @@ def _clone(url: str, destination: Path, timeout: int) -> None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             raise ImportFailed("Git clone timed out.") from error
+        except BaseException:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    if process.poll() is None:
+                        raise
+            process.wait()
+            raise
     except OSError as error:
         raise ImportFailed("Git clone could not be started.") from error
     if result:

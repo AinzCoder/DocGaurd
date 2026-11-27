@@ -277,3 +277,62 @@ def test_clone_timeout_kills_process_group(tmp_path, monkeypatch):
     with pytest.raises(ImportFailed, match="timed out"):
         ingestion._clone("https://github.com/example/project.git", tmp_path / "repository", 1)
     assert killed == [(1234, ingestion.signal.SIGKILL)]
+
+
+def test_clone_wait_failure_reaps_running_process_group(tmp_path, monkeypatch):
+    killed = []
+    waits = []
+
+    class Process:
+        pid = 1234
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if timeout is not None:
+                raise OSError("wait failed")
+            return -9
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(ingestion, "os", SimpleNamespace(
+        name="posix", defpath="/bin", devnull="/dev/null",
+        killpg=lambda pid, sig: killed.append((pid, sig))
+    ))
+    monkeypatch.setattr(ingestion, "signal", SimpleNamespace(SIGKILL=9))
+    monkeypatch.setattr(ingestion.subprocess, "Popen", lambda *args, **kwargs: Process())
+
+    with pytest.raises(ImportFailed):
+        ingestion._clone("https://github.com/example/project.git", tmp_path / "repository", 1)
+
+    assert killed == [(1234, ingestion.signal.SIGKILL)]
+    assert waits == [1, None]
+
+
+def test_clone_wait_failure_does_not_signal_exited_process(tmp_path, monkeypatch):
+    waits = []
+
+    class Process:
+        pid = 1234
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if timeout is not None:
+                raise OSError("wait failed")
+            return 0
+
+        def poll(self):
+            return 0
+
+    def unexpected_kill(*args):
+        pytest.fail("An exited process group must not be signaled")
+
+    monkeypatch.setattr(ingestion, "os", SimpleNamespace(
+        name="posix", defpath="/bin", devnull="/dev/null", killpg=unexpected_kill
+    ))
+    monkeypatch.setattr(ingestion.subprocess, "Popen", lambda *args, **kwargs: Process())
+
+    with pytest.raises(ImportFailed):
+        ingestion._clone("https://github.com/example/project.git", tmp_path / "repository", 1)
+
+    assert waits == [1, None]
