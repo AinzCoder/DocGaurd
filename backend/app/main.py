@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from pathlib import Path
 from git import Repo
 from git.exc import GitCommandError
-import tempfile
 import uuid
 from fastapi.middleware.cors import CORSMiddleware
 import json
@@ -20,7 +19,7 @@ from drift_analysis.drift_detector import (
 )
 
 from git_analysis.git_analyzer import NotGitRepositoryError, get_java_file_changes
-from models.code_model import CodeFile
+from models.code_model import CodeFile, symbol_identity, symbol_signature
 from analyzer.repository_analyzer import analyze_full_repository
 from documentation_generation.full_documentation_generator import (
     generate_full_documentation
@@ -620,7 +619,8 @@ def generate_full_documentation_endpoint(
         or not result.get("generated_markdown")
         or any(
             item.get("stage") in {
-                "class_generation", "method_generation", "overview_generation"
+                "class_generation", "method_generation",
+                "constructor_generation", "overview_generation"
             }
             for item in result.get("errors", [])
         )
@@ -655,6 +655,7 @@ def generate_full_documentation_endpoint(
         "generated_markdown": result["generated_markdown"],
         "generated_classes": result.get("generated_classes", []),
         "generated_methods": result.get("generated_methods", []),
+        "generated_constructors": result.get("generated_constructors", []),
         "repository_overview": result.get("repository_overview"),
         "ambiguous_documentation_mappings": result.get(
             "ambiguous_documentation_mappings",
@@ -835,48 +836,45 @@ def analyze_repository(request: AnalyzeRequest, access: Access = Depends(authent
             language="Java"
         )
 
-        with tempfile.TemporaryDirectory() as tempDirectory:
-            for side, sourcePath, sourceContent, isJava in (
-                (
-                    "old",
-                    oldPath,
-                    file_change["old_content"],
-                    bool(oldPath and oldPath.lower().endswith(".java"))
-                ),
-                (
-                    "new",
-                    newPath,
-                    file_change["new_content"],
-                    bool(newPath and newPath.lower().endswith(".java"))
-                )
-            ):
-                if not isJava:
-                    continue
-                if sourceContent is None:
-                    errors.append({
-                        "stage": "source_read",
-                        "file": sourcePath,
-                        "message": (
-                            f"Java source contents are unavailable for "
-                            f"{side} version."
-                        )
-                    })
-                    continue
+        for side, sourcePath, sourceContent, isJava in (
+            (
+                "old",
+                oldPath,
+                file_change["old_content"],
+                bool(oldPath and oldPath.lower().endswith(".java"))
+            ),
+            (
+                "new",
+                newPath,
+                file_change["new_content"],
+                bool(newPath and newPath.lower().endswith(".java"))
+            )
+        ):
+            if not isJava:
+                continue
+            if sourceContent is None:
+                errors.append({
+                    "stage": "source_read",
+                    "file": sourcePath,
+                    "message": (
+                        f"Java source contents are unavailable for "
+                        f"{side} version."
+                    )
+                })
+                continue
 
-                tempPath = Path(tempDirectory) / f"{side}.java"
-                try:
-                    tempPath.write_bytes(sourceContent)
-                    model = analyze_java_file(str(tempPath))
-                    if side == "old":
-                        oldModel = model
-                    else:
-                        newModel = model
-                except Exception as error:
-                    errors.append({
-                        "stage": "java_analysis",
-                        "file": sourcePath,
-                        "message": str(error)
-                    })
+            try:
+                model = analyze_java_file(sourcePath, source_code=sourceContent)
+                if side == "old":
+                    oldModel = model
+                else:
+                    newModel = model
+            except Exception as error:
+                errors.append({
+                    "stage": "java_analysis",
+                    "file": sourcePath,
+                    "message": str(error)
+                })
 
         if not any(
             error["stage"] in {"source_read", "java_analysis"}
@@ -886,7 +884,8 @@ def analyze_repository(request: AnalyzeRequest, access: Access = Depends(authent
             for change in changes:
                 isRemoved = change["type"] in {
                     "class_removed",
-                    "method_removed"
+                    "method_removed",
+                    "constructor_removed"
                 }
                 sourceFile = (
                     oldPath
@@ -896,8 +895,13 @@ def analyze_repository(request: AnalyzeRequest, access: Access = Depends(authent
                 change["source_file"] = sourceFile
 
                 methodName = change.get("method")
+                sourceModel = oldModel if isRemoved else newModel
+                if change["type"] in {"class_added", "class_removed"}:
+                    change["symbol_identity"] = symbol_identity(
+                        sourceFile, sourceModel.package, change["class"],
+                        "class", change["class"]
+                    )
                 if methodName:
-                    sourceModel = oldModel if isRemoved else newModel
                     classInfo = next(
                         (
                             item for item in sourceModel.classes
@@ -933,9 +937,11 @@ def analyze_repository(request: AnalyzeRequest, access: Access = Depends(authent
                             for parameter in methodInfo.parameters
                         ]
                         change["method_signature"] = (
-                            f"{methodInfo.name}("
-                            + ", ".join(change["parameter_types"])
-                            + ")"
+                            symbol_signature(methodInfo.name, methodInfo.parameters)
+                        )
+                        change["symbol_identity"] = symbol_identity(
+                            sourceFile, sourceModel.package, classInfo.name,
+                            "method", methodInfo.name, methodInfo.parameters
                         )
 
         documentation_files = []

@@ -1,8 +1,10 @@
 import sys
+import re
 from pathlib import Path
 
 import pytest
 import requests
+from git import Repo
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -115,7 +117,7 @@ def test_generates_one_undocumented_method_from_actual_source(
 
     result = generate(tmp_path)
 
-    assert result["generation_status"] == "complete"
+    assert result["generation_status"] == "complete", result["errors"]
     assert len(result["generated_methods"]) == 1
     assert result["generated_methods"][0]["signature"] == "value(int)"
     assert "return input + 1;" in prompts[0]
@@ -195,8 +197,8 @@ def test_generates_missing_class_and_method_for_multiple_classes(
         "Alpha",
         "Beta"
     }
-    assert "### Alpha" in result["generated_markdown"]
-    assert "### Beta" in result["generated_markdown"]
+    assert "#### class Alpha — `Services.java`" in result["generated_markdown"]
+    assert "#### class Beta — `Services.java`" in result["generated_markdown"]
 
 
 def test_class_context_uses_supported_methods_not_fields_or_constructors(
@@ -244,7 +246,7 @@ def test_overloaded_methods_keep_distinct_signatures(tmp_path, monkeypatch):
         "find(int)",
         "find(String)"
     }
-    assert result["generated_markdown"].count("#### find(") == 2
+    assert result["generated_markdown"].count("##### Method: `find(") == 2
 
 
 def test_already_documented_method_is_skipped(tmp_path, monkeypatch):
@@ -384,7 +386,7 @@ def test_large_method_context_is_bounded_and_flagged(tmp_path, monkeypatch):
     assert len(method_prompt) < 15000
     assert "INCOMPLETE" in method_prompt
     assert result["generated_methods"][0]["source_context_complete"] is False
-    assert result["generation_status"] == "partial"
+    assert result["generation_status"] == "partial", result["errors"]
 
 
 def test_ollama_unavailable_returns_failed_not_successful_empty_document(
@@ -452,7 +454,7 @@ def test_repository_document_retrieval_failure_is_reported_but_generation_contin
 
     result = generate(tmp_path)
 
-    assert result["generation_status"] == "partial"
+    assert result["generation_status"] == "partial", result["errors"]
     assert result["generated_methods"]
     assert any(
         item["stage"] == "documentation_retrieval"
@@ -1025,3 +1027,343 @@ def test_unicode_survives_python_json_and_fastapi_transport(
     assert unicode_text in response.content.decode("utf-8")
     assert unicode_text in response.json()["generated_markdown"]
     assert "â" not in response.content.decode("utf-8")
+
+
+def test_deterministic_markdown_groups_files_classes_and_explicit_constructors(
+    tmp_path,
+    monkeypatch
+):
+    write_file(
+        tmp_path,
+        "src/z/Shared.java",
+        "package z;\n"
+        "class Shared {\n"
+        "    private int id;\n"
+        "    /** Creates the default instance. */\n"
+        "    Shared() {}\n"
+        "    Shared(int id) { this.id = id; }\n"
+        "    int find(int value) { return value; }\n"
+        "    int find(String value) { return value.length(); }\n"
+        "    void ping() {}\n"
+        "    void process(java.util.List<String>[] entries, String... names) {}\n"
+        "    class Inner {\n"
+        "        Inner(String value) {}\n"
+        "        String get() { return \"value\"; }\n"
+        "    }\n"
+        "}\n"
+        "class Second { int value() { return 1; } }\n"
+    )
+    write_file(
+        tmp_path,
+        "src/a/Shared.java",
+        "package a;\n"
+        "class Shared {\n"
+        "    Shared(String value) {}\n"
+        "    String value() { return \"value\"; }\n"
+        "}\n"
+    )
+    write_file(
+        tmp_path,
+        "src/r/Item.java",
+        "package r;\n"
+        "/** Represents a named item. */\n"
+        "record Item(String name) {\n"
+        "    Item {\n"
+        "        if (name == null) throw new IllegalArgumentException();\n"
+        "    }\n"
+        "    String label() { return name; }\n"
+        "}\n"
+    )
+    write_file(
+        tmp_path,
+        "README.md",
+        "# Project Notes\n\n"
+        "## Maintainer notes\n\nKeep this manual section.\n"
+    )
+    mock_model(monkeypatch)
+
+    first = generate(tmp_path)
+    second = generate(tmp_path)
+    markdown = first["generated_markdown"]
+
+    assert first["generation_status"] == "complete", first["errors"]
+    assert second["generated_markdown"] == markdown
+    assert [
+        markdown.index(f"### Source file: `{path}`")
+        for path in ("src/a/Shared.java", "src/r/Item.java", "src/z/Shared.java")
+    ] == sorted(
+        markdown.index(f"### Source file: `{path}`")
+        for path in ("src/a/Shared.java", "src/r/Item.java", "src/z/Shared.java")
+    )
+    assert "#### class a.Shared — `src/a/Shared.java`" in markdown
+    assert "#### class z.Shared — `src/z/Shared.java`" in markdown
+    assert "#### class z.Outer.Inner" not in markdown
+    assert "#### class z.Shared.Inner — `src/z/Shared.java`" in markdown
+    assert "#### class z.Second — `src/z/Shared.java`" in markdown
+    declaration_order = [
+        markdown.index("#### class z.Shared — `src/z/Shared.java`"),
+        markdown.index("#### class z.Shared.Inner — `src/z/Shared.java`"),
+        markdown.index("#### class z.Second — `src/z/Shared.java`")
+    ]
+    assert declaration_order == sorted(declaration_order)
+    assert "#### record r.Item — `src/r/Item.java`" in markdown
+    assert {item["signature"] for item in first["generated_constructors"]} >= {
+        "Shared()",
+        "Shared(int)",
+        "Shared(String)",
+        "Inner(String)",
+        "Item(String)"
+    }
+    assert "Table of Contents" in markdown
+    assert "Keep this manual section." not in markdown
+    assert not re.search(r"\b[A-Za-z]:[\\/]", markdown)
+
+    default_constructor = markdown.split(
+        "##### Constructor: `Shared()`",
+        1
+    )[1].split("\n##### ", 1)[0]
+    parameterless_method = markdown.split(
+        "##### Method: `ping()`",
+        1
+    )[1].split("\n##### ", 1)[0]
+    parameterized_constructor = markdown.split(
+        "##### Constructor: `Shared(int)`",
+        1
+    )[1].split("\n##### ", 1)[0]
+    assert "Creates the default instance." in default_constructor
+    assert "**Returns**" not in default_constructor
+    assert "| Name | Type |" not in default_constructor
+    assert "**Returns**" not in parameterless_method
+    assert "| Name | Type |" not in parameterless_method
+    assert "**Returns**" not in parameterized_constructor
+    assert "| id | int |" in parameterized_constructor
+    process_method = markdown.split(
+        "##### Method: `process(",
+        1
+    )[1].split("\n##### ", 1)[0]
+    assert "| entries | java.util.List<String>[] |" in process_method
+    assert "| names | String... |" in process_method
+
+
+def test_source_types_and_default_package_have_deterministic_sections(
+    tmp_path
+):
+    source = write_file(
+        tmp_path,
+        "Types.java",
+        "/** Runs a task. */\n"
+        "interface Worker { void run(); }\n"
+        "/** Lists modes. */\n"
+        "enum Mode { READY; }\n"
+        "/** Stores a name. */\n"
+        "record Snapshot(String name) {}\n"
+        "/** Marks a declaration. */\n"
+        "@interface Marker {}\n"
+        "/** Provides a value. */\n"
+        "class Commented { int value() { return 1; } }\n"
+    )
+    parsed_classes = generator._class_nodes(source.read_bytes())
+    generated_classes = []
+    coverage_classes = []
+    for class_name, node in parsed_classes.items():
+        identity = {
+            "source_file": "Types.java",
+            "qualified_class": class_name,
+            "kind": "class",
+            "name": class_name,
+            "parameter_types": []
+        }
+        generated_classes.append({
+            "source_file": "Types.java",
+            "package": None,
+            "class": class_name,
+            "kind": node["kind"],
+            "symbol_identity": identity,
+            "description": "Source-backed test description.",
+            "start_line": node["start_line"],
+            "end_line": node["end_line"]
+        })
+        coverage_classes.append({
+            "source_file": "Types.java",
+            "package": None,
+            "class": class_name,
+            "kind": node["kind"],
+            "symbol_identity": identity,
+            "start_line": node["start_line"],
+            "coverage": "missing"
+        })
+    markdown = generator._render_markdown(
+        None,
+        generated_classes,
+        [],
+        [],
+        coverage_classes
+    )
+    generator._validate_generated_markdown(
+        markdown,
+        generated_classes,
+        [],
+        []
+    )
+
+    assert "**Package:** `(default package)`" in markdown
+    for heading in (
+        "#### interface Worker — `Types.java`",
+        "#### enum Mode — `Types.java`",
+        "#### record Snapshot — `Types.java`",
+        "#### annotation Marker — `Types.java`",
+        "#### class Commented — `Types.java`"
+    ):
+        assert heading in markdown
+
+
+def test_absolute_local_paths_in_model_content_fail_preview_validation(
+    tmp_path,
+    monkeypatch
+):
+    write_file(tmp_path, "A.java", "class A { int value() { return 1; } }\n")
+    write_file(tmp_path, "README.md", "")
+
+    def model(prompt):
+        if "Write factual Markdown documentation for this Java class" in prompt:
+            return r"Source is located at C:\Users\Private\A.java."
+        return valid_method_markdown()
+
+    mock_model(monkeypatch, response=model)
+
+    result = generate(tmp_path)
+
+    assert result["generation_status"] == "failed"
+    assert result["generated_markdown"] is None
+    assert any(
+        error["stage"] == "markdown_validation"
+        and "absolute local filesystem path" in error["message"]
+        for error in result["errors"]
+    )
+
+
+def test_synthetic_git_repository_preview_approval_rejection_and_staleness(
+    tmp_path,
+    client,
+    monkeypatch
+):
+    Repo.init(str(tmp_path))
+    one = write_file(
+        tmp_path,
+        "src/one/Book.java",
+        "package one;\n"
+        "class Book {\n"
+        "    Book() {}\n"
+        "    Book(int id) { this.id = id; }\n"
+        "    private int id;\n"
+        "    int find(int value) { return value; }\n"
+        "    int find(String value) { return value.length(); }\n"
+        "    class Chapter { Chapter(String title) {} int pages() { return 1; } }\n"
+        "}\n"
+    )
+    write_file(
+        tmp_path,
+        "src/two/Book.java",
+        "package two;\n"
+        "class Book { String title() { return \"second\"; } }\n"
+    )
+    target = write_file(
+        tmp_path,
+        "README.md",
+        "# Library API\n\n## Maintainer notes\n\nPreserve this manual section.\n"
+    )
+    original = target.read_bytes()
+    mock_model(monkeypatch)
+
+    preview_response = client.post(
+        "/documentation/generate/full",
+        json={
+            "repository_path": str(tmp_path.resolve()),
+            "target_documentation_file": "README.md",
+            "include_repository_overview": False
+        }
+    )
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
+    assert preview["generation_status"] == "complete", preview["errors"]
+    assert len(preview["generated_constructors"]) == 3
+    assert "#### class one.Book — `src/one/Book.java`" in preview["generated_markdown"]
+    assert "#### class two.Book — `src/two/Book.java`" in preview["generated_markdown"]
+    assert target.read_bytes() == original
+
+    approval = client.post(
+        f"/documentation/generation/{preview['generation_id']}/approve",
+        json={"decision": "approve"}
+    )
+    assert approval.status_code == 200, approval.text
+    approved_content = target.read_text(encoding="utf-8")
+    assert "Preserve this manual section." in approved_content
+    assert approved_content.count("### Source file: `src/one/Book.java`") == 1
+    assert approved_content.count("### Source file: `src/two/Book.java`") == 1
+    assert approved_content.count("##### Constructor: `Book()`") == 1
+
+    repeated = client.post(
+        "/documentation/generate/full",
+        json={
+            "repository_path": str(tmp_path.resolve()),
+            "target_documentation_file": "README.md",
+            "include_repository_overview": False
+        }
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["generated_classes"] == []
+    assert repeated.json()["generated_methods"] == []
+    assert repeated.json()["generated_constructors"] == []
+    assert target.read_text(encoding="utf-8") == approved_content
+
+    one.write_text(
+        one.read_text(encoding="utf-8").replace(
+            "    class Chapter",
+            "    String author() { return \"writer\"; }\n"
+            "    class Chapter"
+        ),
+        encoding="utf-8"
+    )
+    rejection_preview = client.post(
+        "/documentation/generate/full",
+        json={
+            "repository_path": str(tmp_path.resolve()),
+            "target_documentation_file": "README.md",
+            "include_repository_overview": False
+        }
+    ).json()
+    before_rejection = target.read_bytes()
+    rejection = client.post(
+        f"/documentation/generation/{rejection_preview['generation_id']}/reject",
+        json={"decision": "reject"}
+    )
+    assert rejection.status_code == 200
+    assert target.read_bytes() == before_rejection
+
+    one.write_text(
+        one.read_text(encoding="utf-8").replace(
+            "    String author()",
+            "    boolean isAvailable() { return true; }\n"
+            "    String author()"
+        ),
+        encoding="utf-8"
+    )
+    stale_preview = client.post(
+        "/documentation/generate/full",
+        json={
+            "repository_path": str(tmp_path.resolve()),
+            "target_documentation_file": "README.md",
+            "include_repository_overview": False
+        }
+    ).json()
+    one.write_text(
+        one.read_text(encoding="utf-8") + "\n// changed after preview\n",
+        encoding="utf-8"
+    )
+    before_stale_approval = target.read_bytes()
+    stale = client.post(
+        f"/documentation/generation/{stale_preview['generation_id']}/approve",
+        json={"decision": "approve"}
+    )
+    assert stale.status_code == 409
+    assert target.read_bytes() == before_stale_approval

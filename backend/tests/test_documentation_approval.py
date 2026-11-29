@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import main as app_module
 from approval import generation_workflow
+from approval.generation_markdown import merge_generated_documentation
 from approval.generation_store import create_pending_record, get_record
 
 
@@ -32,12 +33,13 @@ def create_record(
     status="complete",
     classes=None,
     methods=None,
+    constructors=None,
     ambiguous=None
 ):
     source = write_file(
         root,
         "src/A.java",
-        "package sample;\nclass A { int run() { return 1; } }\n"
+        "package sample;\nclass A { A() {} int run() { return 1; } }\n"
     )
     target = root / "docs" / "API.md"
     if target_content is not None:
@@ -92,6 +94,7 @@ def create_record(
         ),
         "generated_classes": class_items,
         "generated_methods": method_items,
+        "generated_constructors": constructors or [],
         "repository_overview": None,
         "ambiguous_documentation_mappings": ambiguous or [],
         "generation_status": status,
@@ -175,9 +178,58 @@ def test_approval_preserves_existing_markdown_and_inserts_sections(
     assert response.json()["status"] == "approved"
     content = target.read_text(encoding="utf-8")
     assert original_section in content
-    assert "### A" in content
-    assert "#### run()" in content
+    assert "#### class sample.A — `src/A.java`" in content
+    assert "##### Method: `run()`" in content
+    assert "Table of Contents" in content
     assert content.count("# Repository Documentation") == 0
+
+
+def test_constructor_approval_is_structured_and_repeatable(
+    client,
+    tmp_path,
+    monkeypatch
+):
+    store_path = configure_storage(monkeypatch, tmp_path)
+    target_content = "# API\n\n## Manual\nKeep this.\n"
+    target = write_file(tmp_path, "docs/API.md", target_content)
+    constructor = {
+        "source_file": "src/A.java",
+        "package": "sample",
+        "class": "A",
+        "name": "A",
+        "signature": "A()",
+        "parameters": [],
+        "documentation": "Initializes the object.",
+        "start_line": 2,
+        "end_line": 2,
+        "symbol_identity": {
+            "source_file": "src/A.java",
+            "qualified_class": "sample.A",
+            "kind": "constructor",
+            "name": "A",
+            "parameter_types": []
+        }
+    }
+    record, _ = create_record(
+        tmp_path,
+        store_path,
+        target_content=target_content,
+        constructors=[constructor]
+    )
+
+    response = approve(client, record["generation_id"])
+
+    assert response.status_code == 200, response.text
+    content = target.read_text(encoding="utf-8")
+    assert "##### Constructor: `A()`" in content
+    assert "Initializes the object." in content
+    constructor_section = content.split(
+        "##### Constructor: `A()`",
+        1
+    )[1].split("\n##### ", 1)[0]
+    assert "Returns" not in constructor_section
+    assert "Keep this." in content
+    assert merge_generated_documentation(content, record) == content
 
 
 def test_rejection_records_audit_without_writing_markdown(
@@ -377,8 +429,8 @@ def test_overloaded_methods_are_inserted_with_distinct_signatures(
 
     assert response.status_code == 200
     content = target.read_text(encoding="utf-8")
-    assert "### find(int)" in content
-    assert "### find(String)" in content
+    assert "### Method: `find(int)`" in content
+    assert "### Method: `find(String)`" in content
 
 
 def test_multiple_classes_are_merged_into_separate_sections(
@@ -429,8 +481,8 @@ def test_multiple_classes_are_merged_into_separate_sections(
 
     assert response.status_code == 200
     content = target.read_text(encoding="utf-8")
-    assert "### A" in content
-    assert "### B" in content
+    assert "#### class A — `src/Pair.java`" in content
+    assert "#### class B — `src/Pair.java`" in content
 
 
 def test_partial_preview_approval_inserts_only_generated_content(

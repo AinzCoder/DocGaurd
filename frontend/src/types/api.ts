@@ -121,6 +121,11 @@ export interface CoverageSummary {
   missing_method_count: number;
   ambiguous_method_count: number;
   unsupported_method_count: number;
+  constructor_count?: number;
+  documented_constructor_count?: number;
+  missing_constructor_count?: number;
+  ambiguous_constructor_count?: number;
+  unsupported_constructor_count?: number;
   documentation_file_count: number;
   empty_documentation_file_count: number;
 }
@@ -131,6 +136,7 @@ export interface DocumentationFinding {
   documentation_file?: string | null;
   class?: string | null;
   method?: string | null;
+  constructor_name?: string | null;
   signature?: string | null;
   documentation_target?: string | null;
   reason?: string | null;
@@ -151,6 +157,13 @@ export interface ClassCoverage {
   documentation_file?: string | null;
   methods: Array<{
     method: string;
+    signature: string;
+    coverage: string;
+    documentation_file?: string | null;
+    [key: string]: unknown;
+  }>;
+  constructors?: Array<{
+    name: string;
     signature: string;
     coverage: string;
     documentation_file?: string | null;
@@ -203,7 +216,9 @@ export interface GeneratedClass {
   source_file: string;
   package?: string | null;
   class: string;
+  kind?: "class" | "interface" | "enum" | "record" | "annotation";
   identity: string;
+  symbol_identity?: Record<string, unknown>;
   description: string;
   start_line: number;
   end_line: number;
@@ -216,10 +231,26 @@ export interface GeneratedMethod {
   class: string;
   signature: string;
   method: string;
+  return_type?: string | null;
+  parameters?: Array<{ name: string; type: string }>;
   documentation: string;
   start_line: number;
   end_line: number;
   source_context_complete: boolean;
+}
+
+export interface GeneratedConstructor {
+  source_file: string;
+  package?: string | null;
+  class: string;
+  name: string;
+  signature: string;
+  parameters: Array<{ name: string; type: string }>;
+  documentation: string;
+  start_line: number;
+  end_line: number;
+  source_context_complete: boolean;
+  compact?: boolean;
 }
 
 export interface RetrievalSummary {
@@ -248,7 +279,14 @@ export interface FullDocumentationResponse {
   generated_markdown: string | null;
   generated_classes: GeneratedClass[];
   generated_methods: GeneratedMethod[];
+  generated_constructors?: GeneratedConstructor[];
   skipped_documented_methods: Array<{
+    source_file: string;
+    class: string;
+    signature: string;
+    documentation_file?: string | null;
+  }>;
+  skipped_documented_constructors?: Array<{
     source_file: string;
     class: string;
     signature: string;
@@ -287,6 +325,11 @@ export interface GenerationAudit {
     class?: string;
     signature?: string;
   }>;
+  generated_constructors?: Array<{
+    source_file?: string;
+    class?: string;
+    signature?: string;
+  }>;
   failure_reason: string | null;
 }
 
@@ -298,6 +341,7 @@ export interface GenerationRecord {
   generated_markdown: string;
   generated_classes: GeneratedClass[];
   generated_methods: GeneratedMethod[];
+  generated_constructors?: GeneratedConstructor[];
   repository_overview: string | null;
   ambiguous_documentation_mappings: DocumentationFinding[];
   generation_status: GenerationStatus;

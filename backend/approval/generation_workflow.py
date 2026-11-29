@@ -93,6 +93,14 @@ def _audit_entry(
             }
             for item in record.get("generated_methods", [])
         ],
+        "generated_constructors": [
+            {
+                "source_file": item.get("source_file"),
+                "class": item.get("class"),
+                "signature": item.get("signature")
+            }
+            for item in record.get("generated_constructors", [])
+        ],
         "failure_reason": failure_reason
     }
 
@@ -203,6 +211,7 @@ def approve_generation(
             for item in (
                 record.get("generated_classes", [])
                 + record.get("generated_methods", [])
+                + record.get("generated_constructors", [])
             )
         }
         ambiguous_findings = [

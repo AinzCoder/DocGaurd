@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -58,36 +59,44 @@ def _class_nodes(source_code: bytes) -> dict[str, dict]:
     result = {}
     line_starts = source_line_starts(source_code)
 
-    def visit(node, enclosing_name=None):
-        for child in node.children:
-            if child.type not in CLASS_NODE_TYPES:
-                continue
-            name_node = child.child_by_field_name("name")
-            if name_node is None:
-                continue
-            simple_name = source_code[
-                name_node.start_byte:name_node.end_byte
-            ].decode("utf-8")
-            class_name = (
-                f"{enclosing_name}.{simple_name}"
-                if enclosing_name
-                else simple_name
-            )
-            start_line, end_line = source_line_range(child, line_starts)
-            result[class_name] = {
-                "declaration": source_code[
-                    child.start_byte:(
-                        child.child_by_field_name("body").start_byte
-                        if child.child_by_field_name("body") is not None
-                        else child.end_byte
-                    )
-                ].decode("utf-8"),
-                "start_line": start_line,
-                "end_line": end_line
-            }
-            visit(child, class_name)
+    def visit_class(child, enclosing_name=None):
+        name_node = child.child_by_field_name("name")
+        if name_node is None:
+            return
+        simple_name = source_code[
+            name_node.start_byte:name_node.end_byte
+        ].decode("utf-8")
+        class_name = (
+            f"{enclosing_name}.{simple_name}"
+            if enclosing_name
+            else simple_name
+        )
+        start_line, end_line = source_line_range(child, line_starts)
+        body = child.child_by_field_name("body")
+        result[class_name] = {
+            "declaration": source_code[
+                child.start_byte:(
+                    body.start_byte if body is not None else child.end_byte
+                )
+            ].decode("utf-8"),
+            "kind": {
+                "class_declaration": "class",
+                "interface_declaration": "interface",
+                "enum_declaration": "enum",
+                "record_declaration": "record",
+                "annotation_type_declaration": "annotation"
+            }[child.type],
+            "start_line": start_line,
+            "end_line": end_line
+        }
+        if body is not None:
+            for member in body.named_children:
+                if member.type in CLASS_NODE_TYPES:
+                    visit_class(member, class_name)
 
-    visit(tree.root_node)
+    for child in tree.root_node.named_children:
+        if child.type in CLASS_NODE_TYPES:
+            visit_class(child)
     return result
 
 
@@ -405,6 +414,14 @@ def _validate_model_markdown(
                 "Groq returned invalid method Markdown; required sections "
                 "are missing."
             )
+    if stage == "constructor_generation" and any(
+        section.lower() not in markdown.lower()
+        for section in ("Purpose and behavior", "Behavior")
+    ):
+        raise ValueError(
+            "Groq returned invalid constructor Markdown; required sections "
+            "are missing."
+        )
     if expected_heading:
         lines = markdown.splitlines()
         if lines:
@@ -497,7 +514,7 @@ def _call_model(
             markdown,
             {expected_heading or ""}
         ), None
-    if stage == "method_generation":
+    if stage in {"method_generation", "constructor_generation"}:
         return _flatten_generated_headings(
             markdown,
             {expected_heading or ""}
@@ -588,8 +605,10 @@ throws, catches, or declares them. If a detail is not evident, say so.
 Respect Java integer overflow; do not claim arithmetic is always exact.
 Return the section body only, without a method heading or source heading.
 Use these exact labels: **Purpose and behavior**, **Parameters**,
-**Returns**, and **Behavior**. Include a short bullet under Parameters and
-Returns even when the method has no parameters or returns void.
+**Returns**, and **Behavior**. Include an **Exceptions** section only when
+the included source explicitly declares, throws, or catches exceptions.
+Include a short bullet under Parameters and Returns even when the method has
+no parameters or returns void.
 
 Class: {_class_identity(file_info, class_info)}
 Method signature: {method.get('signature')}
@@ -610,6 +629,144 @@ Existing class documentation context (supporting context, not implementation pro
 Java method implementation:
 {method_source}
 """
+
+
+def _constructor_prompt(
+    file_info: dict,
+    class_info: dict,
+    constructor: dict,
+    constructor_source: str,
+    source_complete: bool,
+    existing_documentation: str
+) -> str:
+    parameter_context = "\n".join(
+        f"- {parameter.get('name')}: {parameter.get('type')}"
+        for parameter in constructor.get("parameters", [])
+    ) or "- None"
+    completeness = (
+        "The complete constructor source range is included."
+        if source_complete
+        else "The constructor source is INCOMPLETE; do not infer omitted behavior."
+    )
+    return f"""Write factual Markdown documentation for this explicit Java
+constructor. Do not invent implicit constructors, return values, exceptions,
+or behavior. Use only the constructor implementation, its source comment,
+and parameter declarations as evidence. Return the section body only, without
+a heading. Use **Purpose and behavior** and **Behavior** labels. Include a
+**Parameters** section only when parameters exist and an **Exceptions**
+section only when directly evidenced by the source.
+
+Class: {_class_identity(file_info, class_info)}
+Constructor signature: {constructor.get('signature')}
+Parameters:
+{parameter_context}
+Source file: {file_info.get('file')}
+Source line range: {constructor.get('start_line')}–{constructor.get('end_line')}
+Extracted source comment: {constructor.get('comment') or 'none'}
+Source completeness: {completeness}
+Existing documentation context (supporting context, not implementation proof):
+{existing_documentation or '(No matching constructor documentation.)'}
+
+Java constructor implementation:
+{constructor_source}
+"""
+
+
+def _symbol_sections(documentation: str) -> dict[str, str]:
+    sections = {}
+    current = None
+    content = []
+    for line in documentation.splitlines():
+        match = re.match(
+            r"^\*\*(Purpose and behavior|Parameters|Returns|Behavior|Exceptions)\*\*\s*$",
+            line,
+            re.I
+        )
+        if match:
+            if current is not None:
+                sections[current] = "\n".join(content).strip()
+            current = match.group(1).casefold()
+            content = []
+        elif current is not None:
+            content.append(line)
+    if current is not None:
+        sections[current] = "\n".join(content).strip()
+    if not sections:
+        sections["purpose and behavior"] = documentation.strip()
+    return sections
+
+
+def _parameter_descriptions(section: str) -> dict[str, str]:
+    descriptions = {}
+    for line in section.splitlines():
+        match = re.match(r"^\s*[-*]\s+([A-Za-z_$][\w$]*)\s*:\s*(.*?)\s*$", line)
+        if match:
+            descriptions[match.group(1)] = match.group(2)
+    return descriptions
+
+
+def _markdown_cell(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+
+
+def _format_symbol_documentation(
+    documentation: str,
+    parameters: list[dict],
+    return_type: str | None = None,
+    constructor: bool = False
+) -> str:
+    sections = _symbol_sections(documentation)
+    purpose = sections.get("purpose and behavior", "").strip()
+    behavior = sections.get("behavior", "").strip()
+    rendered = []
+    if purpose:
+        rendered.extend(["**Description**", "", purpose])
+    if behavior and behavior != purpose:
+        rendered.extend(["", "**Behavior**", "", behavior])
+
+    if parameters:
+        descriptions = _parameter_descriptions(
+            sections.get("parameters", "")
+        )
+        rendered.extend([
+            "",
+            "**Parameters**",
+            "",
+            "| Name | Type | Description |",
+            "| --- | --- | --- |"
+        ])
+        for parameter in parameters:
+            rendered.append(
+                "| "
+                + " | ".join((
+                    _markdown_cell(str(parameter.get("name") or "?")),
+                    _markdown_cell(str(parameter.get("type") or "?")),
+                    _markdown_cell(
+                        descriptions.get(parameter.get("name"), "Not provided.")
+                    )
+                ))
+                + " |"
+            )
+
+    if not constructor and return_type and return_type.strip().lower() != "void":
+        return_description = sections.get("returns", "").strip()
+        if return_description:
+            return_description = re.sub(
+                r"(?m)^\s*[-*]\s*",
+                "",
+                return_description
+            ).strip()
+        rendered.extend([
+            "",
+            "**Returns**",
+            "",
+            f"- `{_markdown_cell(return_type)}`"
+            + (f": {return_description}" if return_description else "")
+        ])
+    exceptions = sections.get("exceptions", "").strip()
+    if exceptions:
+        rendered.extend(["", "**Exceptions**", "", exceptions])
+    return "\n".join(rendered).strip()
 
 
 def _overview_prompt(class_summaries: list[dict]) -> str:
@@ -666,79 +823,361 @@ def _default_target(full_analysis: dict, coverage: dict) -> str:
     return "docs/API.md"
 
 
+def _identity_payload(item: dict, kind: str, name: str) -> dict:
+    identity = item.get("symbol_identity")
+    if isinstance(identity, dict):
+        source_file = (item.get("source_file") or "").replace("\\", "/")
+        identity_file = identity.get("source_file")
+        if (
+            not isinstance(identity_file, str)
+            or Path(identity_file).is_absolute()
+            or ".." in Path(identity_file).parts
+            or identity_file.replace("\\", "/") != source_file
+        ):
+            raise ValueError(
+                "Symbol identity must use its repository-relative source file."
+            )
+        if identity.get("kind") != kind or identity.get("name") != name:
+            raise ValueError("Symbol identity does not match the generated symbol.")
+        return identity
+    source_file = item.get("source_file", "")
+    package = item.get("package")
+    class_name = item.get("class", "")
+    qualified_class = f"{package}.{class_name}" if package else class_name
+    return {
+        "source_file": source_file.replace("\\", "/"),
+        "qualified_class": qualified_class,
+        "kind": kind,
+        "name": name,
+        "parameter_types": [
+            parameter.get("type") or "?"
+            for parameter in item.get("parameters", [])
+        ]
+    }
+
+
+def _identity_marker(identity: dict) -> str:
+    encoded = json.dumps(
+        identity,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+def _anchor(kind: str, identity: dict) -> str:
+    return f"{kind}-{_identity_marker(identity)}"
+
+
+def _validate_generated_markdown(
+    markdown: str,
+    generated_classes: list[dict],
+    generated_methods: list[dict],
+    generated_constructors: list[dict]
+) -> None:
+    if re.search(r"\b[A-Za-z]:[\\/]|\\\\[^\\]+\\|(?<![\w`])/(?:Users|home|tmp|workspace)/", markdown):
+        raise ValueError(
+            "Generated Markdown contains an absolute local filesystem path."
+        )
+    markers = re.findall(r"<!-- docguard:symbol:([a-f0-9]{16}) -->", markdown)
+    if len(markers) != len(set(markers)):
+        raise ValueError("Generated Markdown contains duplicate symbol identities.")
+    anchors = re.findall(r'<a id="([^"]+)"></a>', markdown)
+    if len(anchors) != len(set(anchors)):
+        raise ValueError("Generated Markdown contains duplicate anchors.")
+    toc_targets = re.findall(r"\]\(#([^)]+)\)", markdown)
+    if any(target not in anchors for target in toc_targets):
+        raise ValueError("Generated Markdown contains an invalid table-of-contents link.")
+
+    heading_level = 0
+    for heading in re.finditer(r"(?m)^(#{1,6})\s+.+$", markdown):
+        level = len(heading.group(1))
+        if heading_level and level > heading_level + 1:
+            raise ValueError("Generated Markdown has an invalid heading hierarchy.")
+        heading_level = level
+
+    fence_character = None
+    fence_length = 0
+    for line in markdown.splitlines():
+        fence = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
+        if fence is None:
+            continue
+        marker = fence.group(1)
+        if fence_character is None:
+            fence_character = marker[0]
+            fence_length = len(marker)
+        elif marker[0] == fence_character and len(marker) >= fence_length:
+            fence_character = None
+            fence_length = 0
+    if fence_character is not None:
+        raise ValueError("Generated Markdown contains an unbalanced code fence.")
+
+    expected_symbols = set()
+    expected_files = set()
+    expected_classes = set()
+    expected_headings = []
+    expected_class_headings = set()
+    for kind, items, name_key in (
+        ("class", generated_classes, "class"),
+        ("method", generated_methods, "method"),
+        ("constructor", generated_constructors, "name")
+    ):
+        for item in items:
+            source_file = item.get("source_file", "")
+            if not source_file or Path(source_file).is_absolute() or ".." in Path(
+                source_file
+            ).parts:
+                raise ValueError("Generated symbols must use repository-relative paths.")
+            expected_files.add(source_file.replace("\\", "/"))
+            identity = _identity_payload(item, kind, item.get(name_key, ""))
+            expected_symbols.add(_identity_marker(identity))
+            if kind == "class":
+                package = item.get("package")
+                qualified_name = (
+                    f"{package}.{item.get('class')}"
+                    if package
+                    else item.get("class", "")
+                )
+                expected_headings.append(
+                    f"#### {item.get('kind', 'class')} {qualified_name} — "
+                    f"`{source_file}`"
+                )
+                expected_class_headings.add(expected_headings[-1])
+            else:
+                heading_kind = "Method" if kind == "method" else "Constructor"
+                expected_headings.append(
+                    f"##### {heading_kind}: `{item.get('signature')}`"
+                )
+                class_identity = item.get("class_symbol_identity")
+                if class_identity:
+                    expected_symbols.add(_identity_marker(class_identity))
+                else:
+                    class_identity = {
+                        "source_file": source_file.replace("\\", "/"),
+                        "qualified_class": (
+                            f"{item['package']}.{item['class']}"
+                            if item.get("package")
+                            else item.get("class", "")
+                        ),
+                        "kind": "class",
+                        "name": item.get("class", ""),
+                        "parameter_types": []
+                    }
+                    expected_classes.add(_identity_marker(class_identity))
+                class_package = item.get("package")
+                class_name = item.get("class", "")
+                class_qualified_name = (
+                    f"{class_package}.{class_name}"
+                    if class_package
+                    else class_name
+                )
+                expected_class_headings.add(
+                    f"#### {item.get('class_kind', 'class')} "
+                    f"{class_qualified_name} — `{source_file}`"
+                )
+    if set(markers) != expected_symbols | expected_classes:
+        raise ValueError("Generated Markdown contains unexpected or missing symbol identities.")
+    for source_file in expected_files:
+        if f"### Source file: `{source_file}`" not in markdown:
+            raise ValueError(
+                f"Generated Markdown is missing source file section '{source_file}'."
+            )
+    for heading in expected_headings + sorted(expected_class_headings):
+        if heading not in markdown:
+            raise ValueError(
+                f"Generated Markdown is missing expected symbol heading '{heading}'."
+            )
+
+
 def _render_markdown(
     overview: str | None,
     generated_classes: list[dict],
     generated_methods: list[dict],
+    generated_constructors: list[dict],
     coverage_classes: list[dict]
 ) -> str:
-    lines = ["# Repository Documentation"]
-    if overview:
-        lines.extend(["", "## Overview", "", overview])
-    lines.extend(["", "## Classes"])
-
     generated_class_by_key = {
         (item["source_file"], item["class"]): item
         for item in generated_classes
     }
     methods_by_key = {}
+    constructors_by_key = {}
     for item in generated_methods:
         methods_by_key.setdefault(
             (item["source_file"], item["class"]),
             []
         ).append(item)
+    for item in generated_constructors:
+        constructors_by_key.setdefault(
+            (item["source_file"], item["class"]),
+            []
+        ).append(item)
 
+    classes_by_file = {}
     for class_result in coverage_classes:
-        source_file = class_result.get("source_file")
-        class_name = class_result.get("class")
-        key = (source_file, class_name)
-        class_item = generated_class_by_key.get(key)
-        class_methods = methods_by_key.get(key, [])
-        if class_item is None and not class_methods:
+        key = (class_result.get("source_file"), class_result.get("class"))
+        if not (
+            key in generated_class_by_key
+            or methods_by_key.get(key)
+            or constructors_by_key.get(key)
+        ):
             continue
+        classes_by_file.setdefault(key[0], []).append(class_result)
 
-        identity = class_item["identity"] if class_item else (
-            f"{class_result.get('package') + '.' if class_result.get('package') else ''}"
-            f"{class_name} — {source_file}"
+    lines = ["# Repository Documentation"]
+    if overview:
+        lines.extend(["", "## Overview", "", overview.strip()])
+
+    lines.extend(["", "## Table of Contents"])
+    for source_file in sorted(item for item in classes_by_file if item):
+        file_identity = {
+            "source_file": source_file.replace("\\", "/"),
+            "kind": "source_file"
+        }
+        lines.append(
+            f"- [`{source_file}`](#{_anchor('source', file_identity)})"
         )
-        lines.extend(["", f"### {identity}", ""])
-        if class_item:
-            lines.append(class_item["description"])
-            lines.extend([
-                "",
-                "**Source**",
-                f"- `{source_file}` lines "
-                f"{class_item.get('start_line')}–{class_item.get('end_line')}"
-            ])
-        elif class_result.get("coverage") == "documented":
-            lines.append(
-                "Class documentation already exists; only the missing "
-                "method sections below are previewed."
+        for class_result in sorted(
+            classes_by_file[source_file],
+            key=lambda item: (
+                item.get("start_line") or 0,
+                item.get("class") or ""
             )
-        else:
+        ):
+            class_identity = class_result.get("symbol_identity") or _identity_payload(
+                class_result,
+                "class",
+                class_result.get("class", "")
+            )
+            package = class_result.get("package")
+            qualified_name = (
+                f"{package}.{class_result['class']}"
+                if package
+                else class_result["class"]
+            )
             lines.append(
-                "Class-level documentation was not generated; see the "
-                "generation errors for details."
+                f"  - [{class_result.get('kind', 'class')} "
+                f"{qualified_name}](#{_anchor('class', class_identity)})"
             )
 
-        for method_item in class_methods:
+    lines.extend(["", "## Source Files"])
+    for source_file in sorted(item for item in classes_by_file if item):
+        file_identity = {
+            "source_file": source_file.replace("\\", "/"),
+            "kind": "source_file"
+        }
+        lines.extend([
+            "",
+            f'<a id="{_anchor("source", file_identity)}"></a>',
+            f"### Source file: `{source_file}`",
+            ""
+        ])
+        file_classes = classes_by_file[source_file]
+        package = next(
+            (item.get("package") for item in file_classes if item.get("package")),
+            None
+        )
+        lines.append(f"**Package:** `{package or '(default package)'}`")
+
+        for class_result in sorted(
+            file_classes,
+            key=lambda item: (
+                item.get("start_line") or 0,
+                item.get("class") or ""
+            )
+        ):
+            class_name = class_result.get("class")
+            class_key = (source_file, class_name)
+            class_item = generated_class_by_key.get(class_key)
+            class_identity = class_result.get("symbol_identity") or _identity_payload(
+                class_result,
+                "class",
+                class_name or ""
+            )
+            class_identity = dict(class_identity)
+            class_identity["kind"] = "class"
+            package = class_result.get("package")
+            qualified_name = (
+                f"{package}.{class_name}" if package else class_name
+            )
+            class_kind = class_result.get("kind", "class")
             lines.extend([
                 "",
-                f"#### {method_item['signature']}",
-                "",
-                method_item["documentation"],
-                "",
-                "**Source**",
-                f"- `{source_file}` lines "
-                f"{method_item.get('start_line')}–{method_item.get('end_line')}"
+                f"<!-- docguard:symbol:{_identity_marker(class_identity)} -->",
+                f'<a id="{_anchor("class", class_identity)}"></a>',
+                f"#### {class_kind} {qualified_name} — `{source_file}`",
+                ""
             ])
-            if not method_item["source_context_complete"]:
+            if class_item:
+                lines.extend([
+                    class_item["description"].strip(),
+                    "",
+                    "**Source**",
+                    f"- `{source_file}` lines "
+                    f"{class_item.get('start_line')}–{class_item.get('end_line')}"
+                ])
+            else:
                 lines.append(
-                    "- Implementation context was truncated; review the "
-                    "complete source before approval."
+                    "Class documentation already exists; only missing "
+                    "symbol sections are previewed."
                 )
-    if len(lines) == 3 and not generated_classes and not generated_methods:
-        lines.extend(["", "No missing class or method documentation was found."])
+
+            for constructor in sorted(
+                constructors_by_key.get(class_key, []),
+                key=lambda item: (
+                    item.get("start_line") or 0,
+                    item.get("signature") or ""
+                )
+            ):
+                identity = _identity_payload(
+                    constructor,
+                    "constructor",
+                    constructor.get("name", "")
+                )
+                lines.extend([
+                    "",
+                    f"<!-- docguard:symbol:{_identity_marker(identity)} -->",
+                    f"##### Constructor: `{constructor['signature']}`",
+                    "",
+                    constructor["documentation"].strip(),
+                    "",
+                    "**Source**",
+                    f"- `{source_file}` lines "
+                    f"{constructor.get('start_line')}–{constructor.get('end_line')}"
+                ])
+
+            for method in sorted(
+                methods_by_key.get(class_key, []),
+                key=lambda item: (
+                    item.get("start_line") or 0,
+                    item.get("signature") or ""
+                )
+            ):
+                identity = _identity_payload(
+                    method,
+                    "method",
+                    method.get("method", "")
+                )
+                lines.extend([
+                    "",
+                    f"<!-- docguard:symbol:{_identity_marker(identity)} -->",
+                    f"##### Method: `{method['signature']}`",
+                    "",
+                    method["documentation"].strip(),
+                    "",
+                    "**Source**",
+                    f"- `{source_file}` lines "
+                    f"{method.get('start_line')}–{method.get('end_line')}"
+                ])
+                if not method.get("source_context_complete", True):
+                    lines.append(
+                        "- Implementation context was truncated; review the "
+                        "complete source before approval."
+                    )
+
+    if not generated_classes and not generated_methods and not generated_constructors:
+        lines.extend(["", "No missing class, constructor, or method documentation was found."])
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -757,6 +1196,13 @@ def generate_full_documentation(
         raise NotADirectoryError("Repository path must be a directory.")
 
     full_analysis = analyze_full_repository(str(repository_root))
+    for file_info in full_analysis.get("files", []):
+        if file_info.get("file"):
+            file_info["file"] = file_info["file"].replace("\\", "/")
+    full_analysis["documentation_files"] = [
+        item.replace("\\", "/")
+        for item in full_analysis.get("documentation_files", [])
+    ]
     coverage = analyze_documentation_coverage(
         str(repository_root),
         full_analysis
@@ -791,8 +1237,10 @@ def generate_full_documentation(
 
     generated_classes = []
     generated_methods = []
+    generated_constructors = []
     provider_state: dict[str, str] = {}
     skipped_documented_methods = []
+    skipped_documented_constructors = []
     class_summaries = []
     source_hashes = {}
     retrieval_state = {
@@ -825,6 +1273,14 @@ def generate_full_documentation(
                     "class": class_result.get("class"),
                     "signature": method.get("signature"),
                     "documentation_file": method.get("documentation_file")
+                })
+        for constructor in class_result.get("constructors", []):
+            if constructor.get("coverage") == "documented":
+                skipped_documented_constructors.append({
+                    "source_file": class_result.get("source_file"),
+                    "class": class_result.get("class"),
+                    "signature": constructor.get("signature"),
+                    "documentation_file": constructor.get("documentation_file")
                 })
 
     missing_methods = [
@@ -892,6 +1348,10 @@ def generate_full_documentation(
             class_name = class_result.get("class")
             class_key = (source_file, class_name)
             class_node = class_nodes.get(class_name)
+            if class_node is not None:
+                class_result["kind"] = class_node["kind"]
+                class_result["start_line"] = class_node["start_line"]
+                class_result["end_line"] = class_node["end_line"]
             generated_description = None
 
             if class_key in missing_class_keys:
@@ -971,9 +1431,13 @@ def generate_full_documentation(
                                 "source_file": source_file,
                                 "package": class_result.get("package"),
                                 "class": class_name,
+                                "kind": class_result.get("kind", "class"),
                                 "identity": _class_identity(
                                     file_info,
                                     class_result
+                                ),
+                                "symbol_identity": class_result.get(
+                                    "symbol_identity"
                                 ),
                                 "description": generated_description,
                                 "start_line": class_node["start_line"],
@@ -1065,10 +1529,23 @@ def generate_full_documentation(
                     "class": class_name,
                     "signature": method.get("signature"),
                     "method": method.get("name"),
-                    "documentation": documentation,
+                    "return_type": method.get("return_type"),
+                    "parameters": method.get("parameters", []),
+                    "documentation": _format_symbol_documentation(
+                        documentation,
+                        method.get("parameters", []),
+                        method.get("return_type")
+                    ),
                     "start_line": method.get("start_line"),
                     "end_line": method.get("end_line"),
-                    "source_context_complete": source_complete
+                    "source_context_complete": source_complete,
+                    "symbol_identity": method.get("symbol_identity"),
+                    "class_symbol_identity": selected_class.get(
+                        "symbol_identity"
+                    ),
+                    "class_kind": selected_class.get("kind", "class"),
+                    "class_start_line": selected_class.get("start_line"),
+                    "class_end_line": selected_class.get("end_line")
                 })
                 if not source_complete:
                     errors.append({
@@ -1080,6 +1557,104 @@ def generate_full_documentation(
                             "Method context was truncated; generated "
                             "documentation must be reviewed against the "
                             "complete implementation."
+                        )
+                    })
+
+            for constructor in class_result.get("constructors", []):
+                if constructor.get("coverage") != "missing":
+                    continue
+                constructor_source, source_complete = _method_source(
+                    source,
+                    constructor
+                )
+                if constructor_source is None:
+                    errors.append({
+                        "stage": "constructor_context",
+                        "file": source_file,
+                        "class": class_name,
+                        "constructor": constructor.get("signature"),
+                        "message": (
+                            "Constructor source line range is unavailable or "
+                            "invalid."
+                        )
+                    })
+                    continue
+                if constructor.get("comment"):
+                    documentation = constructor["comment"]
+                    error_message = None
+                else:
+                    existing_docs = _safe_class_documentation(
+                        repository_root,
+                        class_result.get("documentation_file"),
+                        class_result,
+                        errors,
+                        source_file
+                    )
+                    existing_docs = _generation_documentation_context(
+                        repository_root,
+                        (
+                            f"Java constructor {constructor.get('signature')}, "
+                            f"class {class_name}, source file {source_file}"
+                        ),
+                        existing_docs,
+                        retrieval_state
+                    )
+                    prompt = _constructor_prompt(
+                        file_info,
+                        class_result,
+                        constructor,
+                        constructor_source,
+                        source_complete,
+                        existing_docs
+                    )
+                    documentation, error_message = _call_model(
+                        prompt,
+                        "constructor_generation",
+                        constructor.get("signature"),
+                        provider_state
+                    )
+                if error_message:
+                    errors.append({
+                        "stage": "constructor_generation",
+                        "file": source_file,
+                        "class": class_name,
+                        "constructor": constructor.get("signature"),
+                        "message": error_message
+                    })
+                    continue
+                generated_constructors.append({
+                    "source_file": source_file,
+                    "package": class_result.get("package"),
+                    "class": class_name,
+                    "name": constructor.get("name"),
+                    "signature": constructor.get("signature"),
+                    "parameters": constructor.get("parameters", []),
+                    "documentation": _format_symbol_documentation(
+                        documentation,
+                        constructor.get("parameters", []),
+                        constructor=True
+                    ),
+                    "start_line": constructor.get("start_line"),
+                    "end_line": constructor.get("end_line"),
+                    "source_context_complete": source_complete,
+                    "symbol_identity": constructor.get("symbol_identity"),
+                    "class_symbol_identity": class_result.get(
+                        "symbol_identity"
+                    ),
+                    "class_kind": class_result.get("kind", "class"),
+                    "class_start_line": class_result.get("start_line"),
+                    "class_end_line": class_result.get("end_line"),
+                    "compact": constructor.get("compact", False)
+                })
+                if not source_complete:
+                    errors.append({
+                        "stage": "constructor_context",
+                        "file": source_file,
+                        "class": class_name,
+                        "constructor": constructor.get("signature"),
+                        "message": (
+                            "Constructor context was truncated; review the "
+                            "complete source before approval."
                         )
                     })
 
@@ -1131,10 +1706,18 @@ def generate_full_documentation(
             })
 
     has_generated_content = bool(
-        generated_classes or generated_methods or overview
+        generated_classes or generated_methods or generated_constructors or overview
     )
     has_generation_errors = bool(errors)
-    no_missing_documentation = not missing_classes and not missing_methods
+    missing_constructors = [
+        constructor
+        for class_result in coverage.get("classes", [])
+        for constructor in class_result.get("constructors", [])
+        if constructor.get("coverage") == "missing"
+    ]
+    no_missing_documentation = not (
+        missing_classes or missing_methods or missing_constructors
+    )
     if (
         no_missing_documentation
         and not include_repository_overview
@@ -1144,7 +1727,7 @@ def generate_full_documentation(
         generation_status = "partial" if has_generation_errors else "complete"
         generated_markdown = (
             "# Repository Documentation\n\n"
-            "No missing class or method documentation was found.\n"
+            "No missing class, constructor, or method documentation was found.\n"
         )
     elif not has_generated_content:
         generation_status = "failed"
@@ -1163,8 +1746,24 @@ def generate_full_documentation(
             overview,
             generated_classes,
             generated_methods,
+            generated_constructors,
             coverage.get("classes", [])
         )
+        try:
+            _validate_generated_markdown(
+                generated_markdown,
+                generated_classes,
+                generated_methods,
+                generated_constructors
+            )
+        except ValueError as error:
+            errors.append({
+                "stage": "markdown_validation",
+                "file": documentation_target,
+                "message": str(error)
+            })
+            generation_status = "failed"
+            generated_markdown = None
 
     return {
         "repository": full_analysis.get("repository"),
@@ -1172,7 +1771,9 @@ def generate_full_documentation(
         "generated_markdown": generated_markdown,
         "generated_classes": generated_classes,
         "generated_methods": generated_methods,
+        "generated_constructors": generated_constructors,
         "skipped_documented_methods": skipped_documented_methods,
+        "skipped_documented_constructors": skipped_documented_constructors,
         "repository_overview": overview,
         "errors": errors,
         "generation_status": generation_status,
