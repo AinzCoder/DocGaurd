@@ -4,14 +4,14 @@ from pathlib import Path
 
 from approval.generation_markdown import (
     AmbiguousDocumentationMapping,
-    atomic_write_markdown,
-    merge_generated_documentation
+    atomic_write_markdown
 )
 from approval.generation_store import (
     get_record,
     reserve_for_approval,
     update_record
 )
+from approval.repository_snapshot import repository_snapshot
 
 
 class GenerationNotFoundError(LookupError):
@@ -73,6 +73,7 @@ def _audit_entry(
         "repository_identity": record["repository_identity"],
         "documentation_target": record["documentation_target"],
         "status": status,
+        **({"generation_mode": record["generation_mode"]} if record.get("generation_mode") else {}),
         "timestamp": _now(),
         "source_hashes": record.get("source_hashes", {}),
         "documentation_hash_before": target_hash_before,
@@ -92,6 +93,14 @@ def _audit_entry(
                 "signature": item.get("signature")
             }
             for item in record.get("generated_methods", [])
+        ],
+        "generated_constructors": [
+            {
+                "source_file": item.get("source_file"),
+                "class": item.get("class"),
+                "signature": item.get("signature")
+            }
+            for item in record.get("generated_constructors", [])
         ],
         "failure_reason": failure_reason
     }
@@ -198,11 +207,25 @@ def approve_generation(
                 "One or more Java source files changed after preview generation."
             )
 
+        expected_snapshot = record.get("repository_snapshot")
+        if not isinstance(expected_snapshot, dict) or repository_snapshot(repository_root) != expected_snapshot:
+            return _finalize(
+                store_path,
+                generation_id,
+                "processing",
+                "stale",
+                record,
+                expected_target_hash,
+                current_target_hash,
+                "Repository sources or documentation changed after preview generation."
+            )
+
         generated_keys = {
             (item.get("source_file"), item.get("class"))
             for item in (
                 record.get("generated_classes", [])
                 + record.get("generated_methods", [])
+                + record.get("generated_constructors", [])
             )
         }
         ambiguous_findings = [
@@ -221,15 +244,8 @@ def approve_generation(
                 "Ambiguous documentation mapping prevents automatic insertion."
             )
 
-        existing_content = (
-            target_path.read_text(encoding="utf-8")
-            if target_path.exists()
-            else ""
-        )
-        merged_content = merge_generated_documentation(
-            existing_content,
-            record
-        )
+        existing_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        merged_content = record["generated_markdown"]
         if merged_content != existing_content:
             atomic_write_markdown(target_path, merged_content)
         target_hash_after = _hash_file_or_missing(target_path)

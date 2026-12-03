@@ -13,7 +13,7 @@ describe("generated documentation preview", () => {
       value: { writeText },
     });
     const { container } = render(
-      <GeneratedDocumentationPreview markdown={markdown} partial />
+      <GeneratedDocumentationPreview markdown={markdown} partial isFinal />
     );
 
     expect(container.querySelector("pre")?.textContent).toBe(markdown);

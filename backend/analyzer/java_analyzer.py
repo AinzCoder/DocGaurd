@@ -1,5 +1,6 @@
 from pathlib import Path
 from bisect import bisect_right
+import re
 
 from tree_sitter import Language, Parser
 import tree_sitter_java
@@ -8,8 +9,10 @@ from timing import timed
 from models.code_model import (
     Parameter,
     Method,
+    Constructor,
     Class,
-    CodeFile
+    CodeFile,
+    relative_source_file
 )
 
 
@@ -83,6 +86,29 @@ def get_previous_comment(node, source_code):
     return None
 
 
+def get_javadoc_parameters(node, source_code):
+    previous = node.prev_sibling
+    if previous is None or previous.type not in {"comment", "block_comment"}:
+        return {}
+    comment = get_node_text(previous, source_code)
+    if not comment.startswith("/**"):
+        return {}
+    lines = re.sub(r"^/\*\*|\*/$", "", comment).splitlines()
+    descriptions = {}
+    current = None
+    for line in lines:
+        text = re.sub(r"^\s*\*?\s?", "", line).strip()
+        match = re.match(r"@param\s+([A-Za-z_$][\w$]*)\s*(.*)", text)
+        if match:
+            current = match.group(1)
+            descriptions[current] = match.group(2).strip()
+        elif text.startswith("@"):
+            current = None
+        elif current and text:
+            descriptions[current] = (descriptions[current] + " " + text).strip()
+    return descriptions
+
+
 def getFieldText(node, fieldName, sourceCode):
     fieldNode = node.child_by_field_name(fieldName)
     if fieldNode is None:
@@ -130,7 +156,24 @@ def getParameterType(parameterNode, sourceCode):
     if parameterType and parameterNode.type == "spread_parameter":
         parameterType += "..."
 
+    dimensions = parameterNode.child_by_field_name("dimensions")
+    if parameterType and dimensions is not None:
+        parameterType += get_node_text(dimensions, sourceCode)
+
     return parameterType
+
+
+def getParameters(parameterNode, sourceCode):
+    if parameterNode is None:
+        return []
+    return [
+        Parameter(
+            name=getParameterName(child, sourceCode),
+            type=getParameterType(child, sourceCode)
+        )
+        for child in parameterNode.children
+        if child.type in {"formal_parameter", "spread_parameter"}
+    ]
 
 
 def source_line_starts(source_code):
@@ -160,7 +203,10 @@ def getSyntaxError(node):
     return None
 
 
-def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
+def analyzeClassNode(
+    classNode, sourceCode, lineStarts, enclosingName=None,
+    package=None, sourceFile=None
+):
     simpleName = getFieldText(classNode, "name", sourceCode)
     className = (
         f"{enclosingName}.{simpleName}"
@@ -169,6 +215,7 @@ def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
     )
     classBody = classNode.child_by_field_name("body")
     methods = []
+    constructors = []
     nestedClasses = []
 
     if classBody is not None:
@@ -177,28 +224,7 @@ def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
                 methodName = getFieldText(member, "name", sourceCode)
                 returnType = getFieldText(member, "type", sourceCode)
                 parameterNode = member.child_by_field_name("parameters")
-                parameters = []
-
-                if parameterNode is not None:
-                    for parameterNodeChild in parameterNode.children:
-                        if parameterNodeChild.type not in {
-                            "formal_parameter",
-                            "spread_parameter"
-                        }:
-                            continue
-
-                        parameters.append(
-                            Parameter(
-                                name=getParameterName(
-                                    parameterNodeChild,
-                                    sourceCode
-                                ),
-                                type=getParameterType(
-                                    parameterNodeChild,
-                                    sourceCode
-                                )
-                            )
-                        )
+                parameters = getParameters(parameterNode, sourceCode)
 
                 bodyNode = member.child_by_field_name("body")
                 startLine, endLine = source_line_range(member, lineStarts)
@@ -214,9 +240,42 @@ def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
                             else None
                         ),
                         start_line=startLine,
-                        end_line=endLine
+                        end_line=endLine,
+                        parameter_descriptions=get_javadoc_parameters(member, sourceCode)
                     )
                 )
+            elif member.type in {
+                "constructor_declaration", "compact_constructor_declaration"
+            }:
+                compact = member.type == "compact_constructor_declaration"
+                parameterNode = (
+                    classNode.child_by_field_name("parameters")
+                    if compact else member.child_by_field_name("parameters")
+                )
+                bodyNode = member.child_by_field_name("body")
+                modifierNode = next(
+                    (child for child in member.children if child.type == "modifiers"),
+                    None
+                )
+                startLine, endLine = source_line_range(member, lineStarts)
+                constructors.append(Constructor(
+                    name=getFieldText(member, "name", sourceCode),
+                    declaring_class=className,
+                    package=package,
+                    source_file=sourceFile,
+                    parameters=getParameters(parameterNode, sourceCode),
+                    comment=get_previous_comment(member, sourceCode),
+                    body=get_node_text(bodyNode, sourceCode) if bodyNode else None,
+                    start_line=startLine,
+                    end_line=endLine,
+                    modifiers=[
+                        get_node_text(child, sourceCode)
+                        for child in modifierNode.children
+                        if child.type not in {"annotation", "marker_annotation"}
+                    ] if modifierNode else [],
+                    compact=compact,
+                    parameter_descriptions=get_javadoc_parameters(member, sourceCode)
+                ))
             elif member.type in {
                 "class_declaration",
                 "interface_declaration",
@@ -229,7 +288,9 @@ def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
                         member,
                         sourceCode,
                         lineStarts,
-                        className
+                        className,
+                        package,
+                        sourceFile
                     )
                 )
 
@@ -237,7 +298,8 @@ def analyzeClassNode(classNode, sourceCode, lineStarts, enclosingName=None):
         Class(
             name=className,
             methods=methods,
-            comment=get_previous_comment(classNode, sourceCode)
+            comment=get_previous_comment(classNode, sourceCode),
+            constructors=constructors
         ),
         *(
             nestedClass
@@ -283,15 +345,33 @@ def analyze_java_file(
         "record_declaration",
         "annotation_type_declaration"
     }
+    packageNode = next(
+        (node for node in root_node.children if node.type == "package_declaration"),
+        None
+    )
+    packageName = None
+    if packageNode:
+        nameNode = next(
+            (node for node in packageNode.named_children
+             if node.type in {"identifier", "scoped_identifier"}),
+            None
+        )
+        if nameNode:
+            packageName = get_node_text(nameNode, source_code)
+    sourceFile = relative_source_file(str(path))
     classes = [
         classInfo
         for classNode in root_node.children
         if classNode.type in classNodeTypes
-        for classInfo in analyzeClassNode(classNode, source_code, line_starts)
+        for classInfo in analyzeClassNode(
+            classNode, source_code, line_starts,
+            package=packageName, sourceFile=sourceFile
+        )
     ]
 
     return CodeFile(
         file_path=str(path),
         language="Java",
-        classes=classes
+        classes=classes,
+        package=packageName
     )

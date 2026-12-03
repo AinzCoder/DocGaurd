@@ -17,23 +17,37 @@ def _plain_heading(title: str) -> str:
     return title.strip()
 
 
-def _parse_headings(content: str, documentation_file: str) -> list[dict]:
-    content = re.sub(
-        r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$",
-        "",
-        content
-    )
+def _parse_headings(
+    content: str, documentation_file: str, *, require_closed: bool = False
+) -> list[dict]:
     headings = []
-    for line_number, line in enumerate(content.splitlines(), start=1):
-        match = re.match(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
-        if match is None:
-            continue
-        headings.append({
-            "level": len(match.group(1)),
-            "title": _plain_heading(match.group(2)),
-            "line": line_number,
-            "documentation_file": documentation_file
-        })
+    fence_character = None
+    fence_length = 0
+    offset = 0
+    for line_number, line in enumerate(content.splitlines(keepends=True), 1):
+        fence = re.match(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)", line)
+        if fence:
+            marker = fence.group(1)
+            if fence_character is None:
+                fence_character = marker[0]
+                fence_length = len(marker)
+            elif marker[0] == fence_character and len(marker) >= fence_length and not fence.group(2).strip():
+                fence_character = None
+                fence_length = 0
+        elif fence_character is None:
+            match = re.match(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*(?:\r?\n)?$", line)
+            if match:
+                headings.append({
+                    "level": len(match.group(1)),
+                    "title": _plain_heading(match.group(2)),
+                    "line": line_number,
+                    "documentation_file": documentation_file,
+                    "start": offset,
+                    "end": offset + len(line)
+                })
+        offset += len(line)
+    if require_closed and fence_character is not None:
+        raise ValueError("Markdown has an unclosed fenced code block; close it before generating a preview.")
     return headings
 
 
@@ -102,6 +116,12 @@ def _load_documentation(
 
 
 def _class_title_matches(title: str, class_info: dict, source_file: str) -> bool:
+    title = re.sub(
+        r"^(?:class|interface|enum|record|annotation)\s+",
+        "",
+        title,
+        flags=re.IGNORECASE
+    )
     class_name = class_info.get("name")
     if title == class_name:
         return True
@@ -182,6 +202,42 @@ def _class_sections(
     return matches
 
 
+def _description_has_content(text: str) -> bool:
+    text = re.sub(r"<!--.*?-->|<a\s+[^>]*></a>", "", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*\*\*Source(?: file)?:?\*\*.*$", "", text)
+    text = re.sub(r"(?m)^\s*-\s*`[^`]+`\s*(?:lines?\s+[\d–-]+)?\s*$", "", text)
+    return bool(text.strip())
+
+
+def _has_class_description(section: dict) -> bool:
+    lines = section["document"]["content"].splitlines()
+    start = section["heading"]["line"]
+    headings = section["document"]["headings"]
+    next_line = (
+        headings[section["heading_index"] + 1]["line"] - 1
+        if section["heading_index"] + 1 < len(headings)
+        else len(lines)
+    )
+    text = "\n".join(lines[start:next_line])
+    if _description_has_content(text):
+        return True
+    for index in range(section["heading_index"] + 1, section["end_index"]):
+        child = headings[index]
+        if (
+            child["level"] == section["heading"]["level"] + 1
+            and child["title"].casefold() in {"description", "overview"}
+        ):
+            end = (
+                headings[index + 1]["line"] - 1
+                if index + 1 < len(headings)
+                else len(lines)
+            )
+            text = "\n".join(lines[child["line"]:end])
+            if _description_has_content(text):
+                return True
+    return False
+
+
 def _signature_parameter_types(
     title: str, method_name: str, class_name: str | None = None,
     package_name: str | None = None
@@ -250,6 +306,10 @@ def _method_heading_matches(
     class_name: str | None = None,
     package_name: str | None = None
 ) -> str:
+    if title.startswith("Constructor: "):
+        return "none"
+    if title.startswith("Method: "):
+        title = title[len("Method: "):]
     if title == method_name or (
         class_name and title in {
             f"{class_name}.{method_name}",
@@ -275,6 +335,13 @@ def _is_method_heading_scope(ancestors: list[dict]) -> bool:
         ancestor["title"].casefold() in {
             "methods", "method documentation", "operations"
         }
+        for ancestor in ancestors
+    )
+
+
+def _is_constructor_heading_scope(ancestors: list[dict]) -> bool:
+    return all(
+        ancestor["title"].casefold() in {"constructors", "constructor documentation"}
         for ancestor in ancestors
     )
 
@@ -365,6 +432,65 @@ def _method_mapping(
     return "missing", [], []
 
 
+def _constructor_mapping(
+    class_sections: list[dict],
+    constructor: dict
+) -> tuple[str, list[str], list[dict]]:
+    expected_types = tuple(
+        _normalize_type(parameter.get("type") or "?")
+        for parameter in constructor.get("parameters", [])
+    )
+    exact_matches = []
+    uncertain_matches = []
+    for section in class_sections:
+        if section["ambiguous"]:
+            uncertain_matches.append(section)
+            continue
+        headings = section["document"]["headings"]
+        ancestors = []
+        for heading_index in range(
+            section["heading_index"] + 1,
+            section["end_index"]
+        ):
+            heading = headings[heading_index]
+            if heading["level"] <= section["heading"]["level"]:
+                break
+            while ancestors and ancestors[-1]["level"] >= heading["level"]:
+                ancestors.pop()
+            if not _is_constructor_heading_scope(ancestors):
+                ancestors.append(heading)
+                continue
+            title = heading["title"]
+            if title.startswith("Constructor: "):
+                title = title[len("Constructor: "):]
+            elif title.startswith("Method: "):
+                ancestors.append(heading)
+                continue
+            parameter_types = _signature_parameter_types(
+                title,
+                constructor.get("name", ""),
+                section["class_info"].get("name"),
+                section["class_info"].get("package")
+            )
+            if parameter_types is not None and tuple(
+                _normalize_type(item) for item in parameter_types
+            ) == expected_types:
+                exact_matches.append((section, heading))
+            ancestors.append(heading)
+
+    if len(exact_matches) > 1:
+        return "ambiguous", [], [item[1] for item in exact_matches]
+    if exact_matches and not uncertain_matches:
+        return "documented", [exact_matches[0][0]["document"]["path"]], [
+            exact_matches[0][1]
+        ]
+    if uncertain_matches:
+        return "ambiguous", [], [
+            item["heading"] for item in uncertain_matches
+        ]
+    return "missing", [], []
+
+
 def _finding(
     finding_type: str,
     reason: str,
@@ -372,13 +498,18 @@ def _finding(
     class_name: str | None = None,
     method: dict | None = None,
     documentation_target: str | None = None,
-    evidence: dict | None = None
+    evidence: dict | None = None,
+    symbol_kind: str | None = None
 ) -> dict:
     finding = {
         "finding_type": finding_type,
         "source_file": source_file,
         "class": class_name,
-        "method": method.get("name") if method else None,
+        "method": (
+            method.get("name")
+            if method and symbol_kind != "constructor"
+            else None
+        ),
         "reason": reason,
         "review_classification": (
             "review_required"
@@ -389,6 +520,9 @@ def _finding(
         "evidence": evidence or {}
     }
     if method:
+        if symbol_kind == "constructor":
+            finding["constructor_name"] = method.get("name")
+            finding["signature"] = method.get("signature")
         line_range = {}
         if method.get("start_line") is not None:
             line_range["start_line"] = method["start_line"]
@@ -433,6 +567,7 @@ def analyze_documentation_coverage(
     class_results = []
     covered_classes = []
     covered_methods = []
+    covered_constructors = []
     proposed_targets = set()
 
     if not documentation_files:
@@ -481,7 +616,7 @@ def analyze_documentation_coverage(
         class_is_ambiguous = any(section["ambiguous"] for section in sections)
         class_status = (
             "ambiguous" if class_is_ambiguous
-            else "documented" if len(sections) == 1
+            else "documented" if len(sections) == 1 and _has_class_description(sections[0])
             else "ambiguous" if len(sections) > 1
             else "unsupported"
             if (
@@ -499,7 +634,7 @@ def analyze_documentation_coverage(
         })
         class_target = (
             section_paths[0]
-            if class_status == "documented"
+            if len(section_paths) == 1 and class_status in {"documented", "missing"}
             else None
             if class_status == "ambiguous"
             else default_target
@@ -561,7 +696,7 @@ def analyze_documentation_coverage(
                     [],
                     []
                 )
-            elif class_status == "missing":
+            elif class_status == "missing" and not sections:
                 method_status, method_paths, matching_headings = (
                     "missing",
                     [],
@@ -642,13 +777,108 @@ def analyze_documentation_coverage(
                     evidence={"expected_signature": signature}
                 ))
 
+        constructors = class_info.get("constructors", [])
+        constructor_results = []
+        for constructor in constructors:
+            if class_status == "ambiguous":
+                constructor_status, constructor_paths, matching_headings = (
+                    "ambiguous", [], []
+                )
+            elif not markdown_documents and documentation_files:
+                constructor_status, constructor_paths, matching_headings = (
+                    "unsupported", [], []
+                )
+            elif class_status == "missing" and not sections:
+                constructor_status, constructor_paths, matching_headings = (
+                    "missing", [], []
+                )
+            elif errors and not sections:
+                constructor_status, constructor_paths, matching_headings = (
+                    "unsupported", [], []
+                )
+            else:
+                constructor_status, constructor_paths, matching_headings = (
+                    _constructor_mapping(
+                        sections,
+                        constructor
+                    )
+                )
+
+            constructor_result = {
+                **constructor,
+                "coverage": constructor_status,
+                "documentation_file": (
+                    constructor_paths[0]
+                    if len(constructor_paths) == 1
+                    else None
+                )
+            }
+            constructor_results.append(constructor_result)
+            if constructor_status == "documented":
+                covered_constructors.append({
+                    "source_file": source_file,
+                    "class": class_name,
+                    "signature": constructor.get("signature"),
+                    "source_line_range": {
+                        key: constructor[key]
+                        for key in ("start_line", "end_line")
+                        if constructor.get(key) is not None
+                    },
+                    "documentation_file": constructor_paths[0]
+                })
+            elif constructor_status == "missing":
+                target = class_target or default_target
+                proposed_targets.add(target)
+                findings.append(_finding(
+                    "missing_constructor_documentation",
+                    "No matching constructor heading was found in the class documentation section.",
+                    source_file=source_file,
+                    class_name=class_name,
+                    method=constructor,
+                    documentation_target=target,
+                    evidence={"expected_signature": constructor.get("signature")},
+                    symbol_kind="constructor"
+                ))
+            elif constructor_status == "ambiguous":
+                findings.append(_finding(
+                    "ambiguous_documentation_mapping",
+                    "Constructor headings do not identify a unique overload or class section.",
+                    source_file=source_file,
+                    class_name=class_name,
+                    method=constructor,
+                    documentation_target=None,
+                    evidence={
+                        "expected_signature": constructor.get("signature"),
+                        "matching_headings": [
+                            heading["title"]
+                            for heading in matching_headings
+                        ]
+                    },
+                    symbol_kind="constructor"
+                ))
+            elif constructor_status == "unsupported":
+                findings.append(_finding(
+                    "documentation_review_required",
+                    "Constructor coverage could not be determined from the available documentation format or unreadable files.",
+                    source_file=source_file,
+                    class_name=class_name,
+                    method=constructor,
+                    documentation_target=None,
+                    evidence={"expected_signature": constructor.get("signature")},
+                    symbol_kind="constructor"
+                ))
+
         class_results.append({
             "source_file": source_file,
             "package": file_info.get("package"),
             "class": class_name,
+            "comment": class_info.get("comment"),
             "coverage": class_status,
             "documentation_file": class_target,
-            "methods": method_results
+            "mapping_files": section_paths,
+            "methods": method_results,
+            "constructors": constructor_results,
+            "symbol_identity": class_info.get("symbol_identity"),
         })
 
     for change in git_changes or []:
@@ -747,6 +977,11 @@ def analyze_documentation_coverage(
         for item in class_results
         for method in item["methods"]
     ]
+    constructor_statuses = [
+        constructor["coverage"]
+        for item in class_results
+        for constructor in item["constructors"]
+    ]
     return {
         "summary": {
             "java_file_count": full_analysis.get("summary", {}).get(
@@ -762,17 +997,24 @@ def analyze_documentation_coverage(
             "missing_method_count": method_statuses.count("missing"),
             "ambiguous_method_count": method_statuses.count("ambiguous"),
             "unsupported_method_count": method_statuses.count("unsupported"),
+            "constructor_count": len(constructor_statuses),
+            "documented_constructor_count": constructor_statuses.count("documented"),
+            "missing_constructor_count": constructor_statuses.count("missing"),
+            "ambiguous_constructor_count": constructor_statuses.count("ambiguous"),
+            "unsupported_constructor_count": constructor_statuses.count("unsupported"),
             "documentation_file_count": len(documentation_files),
             "empty_documentation_file_count": len(empty_findings)
         },
         "classes": class_results,
         "covered_classes": covered_classes,
         "covered_methods": covered_methods,
+        "covered_constructors": covered_constructors,
         "missing_documentation_findings": [
             finding for finding in findings
             if finding["finding_type"] in {
                 "missing_class_documentation",
                 "missing_method_documentation",
+                "missing_constructor_documentation",
                 "missing_documentation_file"
             }
         ],
@@ -798,13 +1040,14 @@ def find_documentation_mapping(
     class_name: str,
     method_name: str | None = None,
     parameter_types: tuple[str, ...] | None = None,
-    source_file: str | None = None
+    source_file: str | None = None,
+    package: str | None = None
 ) -> dict:
     documents, _, errors = _load_documentation(
         repository_path,
         documentation_files
     )
-    class_info = {"name": class_name, "package": None}
+    class_info = {"name": class_name, "package": package}
     classes = [{"class": class_info, "file": {"file": source_file or ""}}]
     sections = _class_sections(
         documents,

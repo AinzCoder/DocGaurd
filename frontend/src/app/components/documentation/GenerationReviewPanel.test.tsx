@@ -20,6 +20,8 @@ vi.mock("@/lib/api", () => ({
 const generationId = "review-generation";
 const repositoryPath = String.raw`D:\DocGuard\review-fixture`;
 const repositoryIdentity = "c".repeat(64);
+const onApproved = vi.fn();
+const onRejected = vi.fn();
 
 function record(
   overrides: Partial<GenerationRecord> = {}
@@ -30,6 +32,7 @@ function record(
     repository_identity: repositoryIdentity,
     documentation_target: "docs/API.md",
     generated_markdown: "# Proposed API update",
+    preview_format: "merged_v1",
     generated_classes: [],
     generated_methods: [],
     repository_overview: null,
@@ -51,6 +54,8 @@ function renderPanel(initialRecord = record()) {
       generatedMarkdown={initialRecord.generated_markdown}
       verifyRepositoryIdentity={vi.fn().mockResolvedValue(repositoryIdentity)}
       onRecordUpdated={vi.fn()}
+      onApproved={onApproved}
+      onRejected={onRejected}
     />
   );
 }
@@ -61,35 +66,46 @@ beforeEach(() => {
 });
 
 describe("developer review controls", () => {
+  it("requires a fresh merged preview before approving a legacy fragment", async () => {
+    const user = userEvent.setup();
+    const legacy = record({ preview_format: "legacy_fragment" });
+    vi.mocked(getGeneration).mockResolvedValue(legacy);
+    renderPanel(legacy);
+    await user.click(screen.getByRole("button", { name: "Approve update" }));
+    expect(await screen.findByText(/Generate a fresh preview before approval/)).toBeInTheDocument();
+    expect(approveGeneration).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
   it("requires a fresh record and separate confirmation before approval", async () => {
     const user = userEvent.setup();
+    const approved = record({
+      status: "approved",
+      audit: {
+        event_type: "documentation_generation",
+        generation_id: generationId,
+        repository: "review-fixture",
+        repository_identity: repositoryIdentity,
+        documentation_target: "docs/API.md",
+        status: "approved",
+        timestamp: "2026-11-07T10:00:00Z",
+        source_hashes: {},
+        documentation_hash_before: "before",
+        documentation_hash_after: "after",
+        generated_classes: [],
+        generated_methods: [],
+        failure_reason: null,
+      },
+    });
     vi.mocked(getGeneration)
       .mockResolvedValueOnce(record())
       .mockResolvedValueOnce(record())
-      .mockResolvedValueOnce(
-        record({
-          status: "approved",
-          audit: {
-            event_type: "approval",
-            generation_id: generationId,
-            repository: "review-fixture",
-            repository_identity: repositoryIdentity,
-            documentation_target: "docs/API.md",
-            status: "approved",
-            timestamp: "2026-11-07T10:00:00Z",
-            source_hashes: {},
-            documentation_hash_before: "before",
-            documentation_hash_after: "after",
-            generated_classes: [],
-            generated_methods: [],
-            failure_reason: null,
-          },
-        })
-      );
+      .mockResolvedValueOnce(approved);
     vi.mocked(approveGeneration).mockResolvedValue({
       generation_id: generationId,
       status: "approved",
       documentation_target: "docs/API.md",
+      audit: approved.audit,
     } satisfies ApprovalResponse);
     renderPanel();
 
@@ -108,16 +124,11 @@ describe("developer review controls", () => {
     expect(approveGeneration).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Confirm approval" }));
 
-    expect(
-      await screen.findByText("Approval status verified")
-    ).toBeInTheDocument();
+    await waitFor(() => expect(onApproved).toHaveBeenCalledWith(approved));
     expect(approveGeneration).toHaveBeenCalledOnce();
     expect(approveGeneration).toHaveBeenCalledWith(generationId, {
       decision: "approve",
     });
-    expect(
-      await screen.findByText(/target file content changed/)
-    ).toBeInTheDocument();
   });
 
   it("requires explicit rejection confirmation and refreshes the terminal status", async () => {
@@ -156,16 +167,11 @@ describe("developer review controls", () => {
     expect(rejectGeneration).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Confirm rejection" }));
 
-    expect(
-      await screen.findByText("Rejection status verified")
-    ).toBeInTheDocument();
+    await waitFor(() => expect(onRejected).toHaveBeenCalledOnce());
     expect(rejectGeneration).toHaveBeenCalledOnce();
     expect(rejectGeneration).toHaveBeenCalledWith(generationId, {
       decision: "reject",
     });
-    expect(
-      screen.getByText(/rejection does not modify documentation files/)
-    ).toBeInTheDocument();
   });
 
   it("blocks actions when the persisted record has a different repository identity", async () => {
@@ -199,12 +205,14 @@ describe("developer review controls", () => {
     expect(
       await screen.findByText("Action outcome is not yet confirmed")
     ).toBeInTheDocument();
+    expect(screen.getByText(/Connection timed out/)).toBeInTheDocument();
     const refresh = screen.getByRole("button", {
       name: "Refresh status before any further action",
     });
     expect(refresh).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Approve update" })).toBeDisabled();
     expect(approveGeneration).toHaveBeenCalledOnce();
+    expect(onApproved).not.toHaveBeenCalled();
 
     await user.click(refresh);
     expect(await screen.findByText("Persisted status refreshed")).toBeInTheDocument();
@@ -231,6 +239,41 @@ describe("developer review controls", () => {
     ).toBeInTheDocument();
     expect(screen.getAllByText("Source changed.")).not.toHaveLength(0);
     expect(rejectGeneration).not.toHaveBeenCalled();
+    expect(onApproved).not.toHaveBeenCalled();
+  });
+
+  it("does not navigate on a success-shaped response without a file audit", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getGeneration)
+      .mockResolvedValueOnce(record())
+      .mockResolvedValueOnce(record({ status: "approved" }));
+    vi.mocked(approveGeneration).mockResolvedValue({
+      generation_id: generationId, status: "approved", documentation_target: "docs/API.md",
+    });
+    renderPanel();
+    await user.click(screen.getByRole("button", { name: "Approve update" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm approval" }));
+    expect(await screen.findByText("The action response could not be verified")).toBeInTheDocument();
+    expect(onApproved).not.toHaveBeenCalled();
+  });
+
+  it("prevents duplicate submissions while approval is pending", async () => {
+    const user = userEvent.setup();
+    vi.mocked(approveGeneration).mockImplementation(() => new Promise(() => {}));
+    renderPanel();
+    await user.click(screen.getByRole("button", { name: "Approve update" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm approval" }));
+    expect(await screen.findByText("Applying documentation update...")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve update" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject preview" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Approve update" }));
+    expect(approveGeneration).toHaveBeenCalledOnce();
+  });
+
+  it("prevents approval of an already approved generation", () => {
+    renderPanel(record({ status: "approved" }));
+    expect(screen.getByRole("button", { name: "Approve update" })).toBeDisabled();
+    expect(approveGeneration).not.toHaveBeenCalled();
   });
 
   it("prevents approval if persisted generated Markdown is empty", async () => {

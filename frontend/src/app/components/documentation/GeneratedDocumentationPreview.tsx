@@ -6,9 +6,11 @@ import { useState } from "react";
 export default function GeneratedDocumentationPreview({
   markdown,
   partial,
+  isFinal,
 }: {
   markdown: string;
   partial: boolean;
+  isFinal: boolean;
 }) {
   const [rawView, setRawView] = useState(false);
   const [copyMessage, setCopyMessage] = useState("");
@@ -33,7 +35,7 @@ export default function GeneratedDocumentationPreview({
             id="generated-preview-heading"
             className="text-lg font-semibold text-slate-950"
           >
-            Generated Markdown preview
+            {isFinal ? "Proposed final Markdown" : "Legacy Markdown fragment"}
           </h2>
           <p className="mt-1 text-sm text-slate-600">
             {markdown.length.toLocaleString()} characters. This preview is plain
@@ -65,8 +67,9 @@ export default function GeneratedDocumentationPreview({
       )}
 
       <p className="mt-4 rounded-lg border border-cyan-100 bg-cyan-50 px-4 py-3 text-sm leading-6 text-cyan-950">
-        Generated documentation is a preview. Repository documentation is not
-        updated until a developer explicitly approves the change.
+        {isFinal
+          ? "This is the proposed complete target file after merging. Repository documentation is not updated until a developer explicitly approves it."
+          : "This legacy preview is not a merged target file. Generate a fresh preview before approval."}
       </p>
 
       <div className="mt-4 flex flex-wrap gap-2" aria-label="Preview format">

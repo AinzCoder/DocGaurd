@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { useRepositoryAnalysis } from "../repository/RepositoryAnalysisContext";
 
 const navigation = [
@@ -37,11 +37,14 @@ const documentationLinks = [
 
 function NavigationLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
+  return <NavigationItems pathname={pathname} onNavigate={onNavigate} />;
+}
 
+function NavigationItems({ pathname, onNavigate }: { pathname: string | null; onNavigate?: () => void }) {
   return (
     <nav aria-label="Primary navigation" className="space-y-1">
       {navigation.map(({ label, href, icon: Icon, paths }) => {
-        const active = paths.some((path) => pathname === path || (path !== "/" && pathname.startsWith(`${path}/`)));
+        const active = pathname !== null && paths.some((path) => pathname === path || (path !== "/" && pathname.startsWith(`${path}/`)));
 
         return (
           <Link
@@ -66,6 +69,10 @@ function NavigationLinks({ onNavigate }: { onNavigate?: () => void }) {
 
 function WorkspaceNavigation() {
   const pathname = usePathname();
+  return <WorkspaceNavigationContent pathname={pathname} />;
+}
+
+function WorkspaceNavigationContent({ pathname }: { pathname: string | null }) {
   const { repositoryPath } = useRepositoryAnalysis();
   const sections = analysisLinks.some((item) => item.href === pathname)
     ? analysisLinks
@@ -147,7 +154,9 @@ export default function AppShell({
         <p className="mb-3 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">
           Workspace
         </p>
-        <NavigationLinks />
+        <Suspense fallback={<NavigationItems pathname={null} />}>
+          <NavigationLinks />
+        </Suspense>
       </aside>
 
       <div className="min-h-screen lg:pl-64">
@@ -195,12 +204,16 @@ export default function AppShell({
               <p className="mb-3 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">
                 Workspace
               </p>
-              <NavigationLinks onNavigate={() => setMenuOpen(false)} />
+              <Suspense fallback={<NavigationItems pathname={null} onNavigate={() => setMenuOpen(false)} />}>
+                <NavigationLinks onNavigate={() => setMenuOpen(false)} />
+              </Suspense>
             </aside>
           </>
         )}
 
-        <WorkspaceNavigation />
+        <Suspense fallback={<WorkspaceNavigationContent pathname={null} />}>
+          <WorkspaceNavigation />
+        </Suspense>
         <main className="min-h-[calc(100vh-4rem)] px-4 py-7 sm:px-7 sm:py-9 lg:px-10 lg:py-10">
           {children}
         </main>

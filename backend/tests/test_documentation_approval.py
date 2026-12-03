@@ -1,4 +1,6 @@
 import hashlib
+import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -8,8 +10,10 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import main as app_module
-from approval import generation_workflow
-from approval.generation_store import create_pending_record, get_record
+from approval import generation_store, generation_workflow
+from approval.generation_markdown import merge_generated_documentation
+from approval.generation_store import create_pending_record, get_record, update_record
+from approval.repository_snapshot import repository_snapshot
 
 
 @pytest.fixture
@@ -32,12 +36,13 @@ def create_record(
     status="complete",
     classes=None,
     methods=None,
+    constructors=None,
     ambiguous=None
 ):
     source = write_file(
         root,
         "src/A.java",
-        "package sample;\nclass A { int run() { return 1; } }\n"
+        "package sample;\nclass A { A() {} int run() { return 1; } }\n"
     )
     target = root / "docs" / "API.md"
     if target_content is not None:
@@ -92,6 +97,7 @@ def create_record(
         ),
         "generated_classes": class_items,
         "generated_methods": method_items,
+        "generated_constructors": constructors or [],
         "repository_overview": None,
         "ambiguous_documentation_mappings": ambiguous or [],
         "generation_status": status,
@@ -101,6 +107,8 @@ def create_record(
         },
         "target_hash_before": target_hash
     }
+    record["repository_snapshot"] = repository_snapshot(root)
+    record["generated_markdown"] = merge_generated_documentation(target_content or "", record)
     create_pending_record(store_path, record)
     return record, target
 
@@ -175,9 +183,58 @@ def test_approval_preserves_existing_markdown_and_inserts_sections(
     assert response.json()["status"] == "approved"
     content = target.read_text(encoding="utf-8")
     assert original_section in content
-    assert "### A" in content
-    assert "#### run()" in content
+    assert "#### class sample.A — `src/A.java`" in content
+    assert "##### Method: `run()`" in content
+    assert "Table of Contents" in content
     assert content.count("# Repository Documentation") == 0
+
+
+def test_constructor_approval_is_structured_and_repeatable(
+    client,
+    tmp_path,
+    monkeypatch
+):
+    store_path = configure_storage(monkeypatch, tmp_path)
+    target_content = "# API\n\n## Manual\nKeep this.\n"
+    target = write_file(tmp_path, "docs/API.md", target_content)
+    constructor = {
+        "source_file": "src/A.java",
+        "package": "sample",
+        "class": "A",
+        "name": "A",
+        "signature": "A()",
+        "parameters": [],
+        "documentation": "Initializes the object.",
+        "start_line": 2,
+        "end_line": 2,
+        "symbol_identity": {
+            "source_file": "src/A.java",
+            "qualified_class": "sample.A",
+            "kind": "constructor",
+            "name": "A",
+            "parameter_types": []
+        }
+    }
+    record, _ = create_record(
+        tmp_path,
+        store_path,
+        target_content=target_content,
+        constructors=[constructor]
+    )
+
+    response = approve(client, record["generation_id"])
+
+    assert response.status_code == 200, response.text
+    content = target.read_text(encoding="utf-8")
+    assert "##### Constructor: `A()`" in content
+    assert "Initializes the object." in content
+    constructor_section = content.split(
+        "##### Constructor: `A()`",
+        1
+    )[1].split("\n##### ", 1)[0]
+    assert "Returns" not in constructor_section
+    assert "Keep this." in content
+    assert merge_generated_documentation(content, record) == content
 
 
 def test_rejection_records_audit_without_writing_markdown(
@@ -371,14 +428,16 @@ def test_overloaded_methods_are_inserted_with_distinct_signatures(
         "source_hashes": hashes,
         "target_hash_before": hashlib.sha256(target.read_bytes()).hexdigest()
     }
+    record["repository_snapshot"] = repository_snapshot(tmp_path)
+    record["generated_markdown"] = merge_generated_documentation(target.read_text(encoding="utf-8"), record)
     create_pending_record(store_path, record)
 
     response = approve(client, "overloads")
 
     assert response.status_code == 200
     content = target.read_text(encoding="utf-8")
-    assert "### find(int)" in content
-    assert "### find(String)" in content
+    assert "### Method: `find(int)`" in content
+    assert "### Method: `find(String)`" in content
 
 
 def test_multiple_classes_are_merged_into_separate_sections(
@@ -423,14 +482,16 @@ def test_multiple_classes_are_merged_into_separate_sections(
         "source_hashes": {"src/Pair.java": source_hash},
         "target_hash_before": hashlib.sha256(target.read_bytes()).hexdigest()
     }
+    record["repository_snapshot"] = repository_snapshot(tmp_path)
+    record["generated_markdown"] = merge_generated_documentation(target.read_text(encoding="utf-8"), record)
     create_pending_record(store_path, record)
 
     response = approve(client, "two-classes")
 
     assert response.status_code == 200
     content = target.read_text(encoding="utf-8")
-    assert "### A" in content
-    assert "### B" in content
+    assert "#### class A — `src/Pair.java`" in content
+    assert "#### class B — `src/Pair.java`" in content
 
 
 def test_partial_preview_approval_inserts_only_generated_content(
@@ -508,13 +569,14 @@ def test_approved_unicode_is_preserved_and_hashes_recorded(
     stored["generated_methods"][0]["documentation"] = (
         "Value is ₹100 — ready → complete."
     )
+    proposed = merge_generated_documentation(target.read_text(encoding="utf-8"), stored)
     from approval.generation_store import update_record
     update_record(
         store_path,
         "unicode",
         "pending",
         "2026-11-07T12:01:00+05:30",
-        additions={"generated_methods": stored["generated_methods"]},
+        additions={"generated_methods": stored["generated_methods"], "generated_markdown": proposed},
         expected_status="pending"
     )
 
@@ -599,6 +661,164 @@ def test_generation_history_is_exposed_without_markdown_or_source_code(
     )
 
 
+def test_history_orders_creation_times_across_records_and_legacy_entries(
+    client, tmp_path, monkeypatch
+):
+    store = configure_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(app_module, "DATA_DIR", tmp_path)
+    app_module.HISTORY_FILE.write_text(json.dumps([
+        {"decision": "edited", "timestamp": "2026-01-02T10:00:00+02:00", "repository_path": "legacy"},
+        {"decision": "rejected", "timestamp": "invalid", "repository_path": "bad-date"},
+        {"decision": "approved", "repository_path": "missing-date"},
+    ]), encoding="utf-8")
+    for generation_id, created, status in [
+        ("old", "2026-01-01T12:00:00Z", "approved"),
+        ("same-a", "2026-01-03T11:00:00+01:00", "rejected"),
+        ("same-b", "2026-01-03T10:00:00Z", "failed"),
+        ("new", "2026-01-04T10:00:00Z", "pending"),
+    ]:
+        record = {
+            "generation_id": generation_id,
+            "repository": "repo",
+            "repository_identity": "repo",
+            "documentation_target": "API.md",
+            "created_at": created,
+        }
+        create_pending_record(store, record)
+        if status != "pending":
+            update_record(store, generation_id, status, "2026-02-01T00:00:00Z")
+
+    history = client.get("/history").json()["history"]
+    assert [item.get("generation_id", item.get("repository_path")) for item in history] == [
+        "new", "same-b", "same-a", "legacy", "old", "bad-date", "missing-date",
+    ]
+    assert [item["status"] for item in history[:3]] == ["pending", "failed", "rejected"]
+    assert client.get("/history").json()["history"] == history
+
+
+def test_history_uses_stored_creation_column_for_legacy_generation(
+    client, tmp_path, monkeypatch
+):
+    store = configure_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(app_module, "DATA_DIR", tmp_path)
+    create_pending_record(store, {
+        "generation_id": "legacy",
+        "repository": "repo",
+        "repository_identity": "repo",
+        "documentation_target": "API.md",
+        "created_at": "2026-01-02T00:00:00Z",
+    })
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "UPDATE documentation_generations SET record_json = ? WHERE generation_id = ?",
+            (json.dumps({"repository": "repo"}), "legacy"),
+        )
+    item = client.get("/history").json()["history"][0]
+    assert item["created_at"] == "2026-01-02T00:00:00Z"
+    assert item["generation_id"] == "legacy"
+    assert item["status"] == "pending"
+
+
+def test_retention_removes_oldest_completed_and_preserves_active_records(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(generation_store, "MAX_RECORDS", 4)
+    store = tmp_path / "retention.sqlite3"
+
+    def add(generation_id, mode="full"):
+        create_pending_record(store, {
+            "generation_id": generation_id,
+            "repository": "repo",
+            "repository_identity": "repo",
+            "documentation_target": f"{generation_id}.md",
+            "created_at": "2026-01-01T00:00:00Z",
+            "generation_mode": mode,
+        })
+
+    add("old")
+    update_record(store, "old", "approved", "2026-01-02T10:00:00+02:00")
+    add("newer")
+    update_record(store, "newer", "rejected", "2026-01-02T09:00:00Z")
+    add("pending")
+    add("processing")
+    update_record(store, "processing", "processing", "2026-01-01T00:00:00Z")
+
+    add("incremental", mode="change")
+    assert get_record(store, "old") is None
+    assert get_record(store, "newer")["status"] == "rejected"
+    assert get_record(store, "pending")["status"] == "pending"
+    assert get_record(store, "processing")["status"] == "processing"
+    assert get_record(store, "incremental")["generation_mode"] == "change"
+
+    update_record(store, "incremental", "approved", "2026-01-03T00:00:00Z")
+    add("another")
+    assert get_record(store, "newer") is None
+    assert get_record(store, "incremental")["status"] == "approved"
+    assert get_record(store, "pending")["status"] == "pending"
+    assert get_record(store, "processing")["status"] == "processing"
+
+
+def test_retention_does_not_remove_active_records_when_already_over_limit(
+    tmp_path, monkeypatch
+):
+    store = tmp_path / "over-limit.sqlite3"
+    monkeypatch.setattr(generation_store, "MAX_RECORDS", 3)
+    for generation_id in ("one", "two", "three"):
+        create_pending_record(store, {
+            "generation_id": generation_id,
+            "repository_identity": "repo",
+            "documentation_target": f"{generation_id}.md",
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    update_record(store, "two", "processing", "2026-01-02T00:00:00Z")
+    monkeypatch.setattr(generation_store, "MAX_RECORDS", 2)
+    with pytest.raises(ValueError, match="storage is full"):
+        create_pending_record(store, {
+            "generation_id": "four",
+            "repository_identity": "repo",
+            "documentation_target": "four.md",
+            "created_at": "2026-01-03T00:00:00Z",
+        })
+    assert get_record(store, "one")["status"] == "pending"
+    assert get_record(store, "two")["status"] == "processing"
+    assert get_record(store, "three")["status"] == "pending"
+
+
+def test_retention_at_actual_hundred_record_limit(tmp_path):
+    store = tmp_path / "limit.sqlite3"
+    create_pending_record(store, {
+        "generation_id": "oldest",
+        "repository_identity": "repo",
+        "documentation_target": "oldest.md",
+        "created_at": "2026-01-01T00:00:00Z",
+    })
+    update_record(store, "oldest", "approved", "2026-01-01T00:00:00Z")
+    with sqlite3.connect(store) as connection:
+        connection.executemany(
+            """INSERT INTO documentation_generations
+               (generation_id, repository_identity, documentation_target, status,
+                created_at, updated_at, record_json)
+               VALUES (?, 'repo', ?, 'pending', ?, ?, ?)""",
+            [
+                (f"active-{index}", f"{index}.md", "2026-01-02T00:00:00Z",
+                 "2026-01-02T00:00:00Z", "{}")
+                for index in range(99)
+            ],
+        )
+    create_pending_record(store, {
+        "generation_id": "new",
+        "repository_identity": "repo",
+        "documentation_target": "new.md",
+        "created_at": "2026-01-03T00:00:00Z",
+    })
+    with sqlite3.connect(store) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM documentation_generations").fetchone()[0] == 100
+        assert connection.execute(
+            "SELECT COUNT(*) FROM documentation_generations WHERE status = 'pending'"
+        ).fetchone()[0] == 100
+    assert get_record(store, "oldest") is None
+
+
 def test_approval_endpoints_and_legacy_decision_remain_registered(client):
     routes = {
         (method, route.path)
@@ -636,5 +856,5 @@ def test_legacy_decision_rejects_markdown_target_outside_repository(
         }
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert outside_target.read_bytes() == original

@@ -1,4 +1,5 @@
 import pytest
+from conftest import batch_response
 from fastapi.testclient import TestClient
 
 from analyzer.repository_analyzer import analyze_full_repository
@@ -36,8 +37,90 @@ def test_approved_overview_class_heading_is_recognized(tmp_path):
     merged = merge_generated_documentation("# API\n", record)
     write(tmp_path, "docs/API.md", merged)
 
-    assert "##### getId()" in merged
+    assert "##### Method: `getId()`" in merged
     assert coverage(tmp_path)["summary"]["documented_method_count"] == 1
+
+
+def test_identically_named_classes_merge_by_canonical_identity_repeatably():
+    record = {
+        "generated_classes": [
+            {
+                "source_file": "src/one/Shared.java",
+                "package": "one",
+                "class": "Shared",
+                "kind": "class",
+                "description": "First package class.",
+                "symbol_identity": {
+                    "source_file": "src/one/Shared.java",
+                    "qualified_class": "one.Shared",
+                    "kind": "class",
+                    "name": "Shared",
+                    "parameter_types": []
+                }
+            },
+            {
+                "source_file": "src/two/Shared.java",
+                "package": "two",
+                "class": "Shared",
+                "kind": "class",
+                "description": "Second package class.",
+                "symbol_identity": {
+                    "source_file": "src/two/Shared.java",
+                    "qualified_class": "two.Shared",
+                    "kind": "class",
+                    "name": "Shared",
+                    "parameter_types": []
+                }
+            }
+        ],
+        "generated_methods": [
+            {
+                "source_file": "src/one/Shared.java",
+                "package": "one",
+                "class": "Shared",
+                "method": "find",
+                "signature": "find(int)",
+                "parameters": [{"name": "id", "type": "int"}],
+                "documentation": "First lookup.",
+                "symbol_identity": {
+                    "source_file": "src/one/Shared.java",
+                    "qualified_class": "one.Shared",
+                    "kind": "method",
+                    "name": "find",
+                    "parameter_types": ["int"]
+                }
+            },
+            {
+                "source_file": "src/two/Shared.java",
+                "package": "two",
+                "class": "Shared",
+                "method": "find",
+                "signature": "find(String)",
+                "parameters": [{"name": "name", "type": "String"}],
+                "documentation": "Second lookup.",
+                "symbol_identity": {
+                    "source_file": "src/two/Shared.java",
+                    "qualified_class": "two.Shared",
+                    "kind": "method",
+                    "name": "find",
+                    "parameter_types": ["String"]
+                }
+            }
+        ],
+        "generated_constructors": [],
+        "repository_overview": None
+    }
+    original = "# Project\n\n## Manual\nKeep this text.\n"
+
+    merged = merge_generated_documentation(original, record)
+
+    assert "Keep this text." in merged
+    assert "#### class one.Shared — `src/one/Shared.java`" in merged
+    assert "#### class two.Shared — `src/two/Shared.java`" in merged
+    assert merged.count("##### Method: `find(") == 2
+    assert merged.count("Table of Contents") == 1
+    assert merged.count("[`src/one/Shared.java`](#source-") == 1
+    assert merge_generated_documentation(merged, record) == merged
 
 
 def test_qualified_method_heading_requires_correct_class(tmp_path):
@@ -121,7 +204,7 @@ def test_method_only_approval_reuses_qualified_class_and_not_nested_other(tmp_pa
     merged = merge_generated_documentation(original, record)
     write(tmp_path, "API.md", merged)
     assert merged.count("## demo.A") == 1
-    assert "### run()" in merged
+    assert "### Method: `run()`" in merged
     assert "#### run()\nUnrelated." in merged
     assert coverage(tmp_path)["summary"]["documented_method_count"] == 1
 
@@ -164,7 +247,7 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
             "**Behavior**\nReturns the value."
         )
 
-    monkeypatch.setattr(generator, "generate_response", model)
+    monkeypatch.setattr(generator, "generate_response", lambda prompt: batch_response(prompt, model))
     with TestClient(app_module.app) as client:
         before = client.post("/analyze/full", json={"repository_path": str(root)}).json()
         assert before["summary"]["java_file_count"] == 2
@@ -187,8 +270,8 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
         assert [m["signature"] for m in preview["generated_methods"]] == [
             "findOrder(String)"
         ]
-        assert "#### findOrder(String)" in preview["generated_markdown"]
-        assert "#### demo.OrderService" not in preview["generated_markdown"]
+        assert "##### Method: `findOrder(String)`" in preview["generated_markdown"]
+        assert "#### OrderService" in preview["generated_markdown"]
         assert (root / "docs" / "API.md").read_bytes() == target_before
         generation_id = preview["generation_id"]
         assert client.get(f"/documentation/generation/{generation_id}").json()["status"] == "pending"
@@ -198,7 +281,7 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
         )
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "approved"
-        assert "### findOrder(String)" in (root / "docs" / "API.md").read_text(encoding="utf-8")
+        assert "##### Method: `findOrder(String)`" in (root / "docs" / "API.md").read_text(encoding="utf-8")
         after = client.post("/analyze/full", json={"repository_path": str(root)}).json()
         after_coverage = after["documentation_analysis"]
         assert after_coverage["summary"]["documented_method_count"] == 2

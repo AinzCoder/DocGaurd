@@ -21,6 +21,7 @@ import type {
   GenerationAudit,
   GenerationRecord,
 } from "@/types/api";
+import { confirmsFileUpdate } from "@/lib/generationApproval";
 
 type Decision = "approve" | "reject";
 
@@ -215,6 +216,8 @@ export default function GenerationReviewPanel({
   generatedMarkdown,
   verifyRepositoryIdentity,
   onRecordUpdated,
+  onApproved,
+  onRejected,
 }: {
   initialRecord: GenerationRecord;
   repositoryPath: string;
@@ -223,6 +226,8 @@ export default function GenerationReviewPanel({
     repositoryPath: string
   ) => Promise<string | null>;
   onRecordUpdated: (record: GenerationRecord) => void;
+  onApproved: (record: GenerationRecord) => void;
+  onRejected: (record: GenerationRecord) => void;
 }) {
   const [record, setRecord] = useState(initialRecord);
   const [dialogDecision, setDialogDecision] = useState<Decision | null>(null);
@@ -231,6 +236,8 @@ export default function GenerationReviewPanel({
   const [operationError, setOperationError] = useState("");
   const [outcome, setOutcome] = useState<ActionOutcome | null>(null);
   const requestId = useRef(0);
+  const submitting = useRef(false);
+  const [activeDecision, setActiveDecision] = useState<Decision | null>(null);
 
   async function fetchVerifiedRecord(): Promise<GenerationRecord | null> {
     const refreshed = await getGeneration(record.generation_id);
@@ -277,6 +284,10 @@ export default function GenerationReviewPanel({
         setOperationError(
           `The backend record is not pending (current status: ${refreshed.status}). No action was sent.`
         );
+        return;
+      }
+      if (decision === "approve" && refreshed.preview_format !== "merged_v1") {
+        setOperationError("This legacy preview is not a merged target file. Generate a fresh preview before approval.");
         return;
       }
       if (
@@ -326,18 +337,21 @@ export default function GenerationReviewPanel({
 
   async function submitDecision() {
     const decision = dialogDecision;
-    if (!decision || isOperating || isRefreshing) {
+    if (!decision || isOperating || isRefreshing || submitting.current) {
       return;
     }
+    submitting.current = true;
     const operationId = ++requestId.current;
     const expectedStatus = decision === "approve" ? "approved" : "rejected";
     setDialogDecision(null);
     setIsOperating(true);
+    setActiveDecision(decision);
     setOperationError("");
     setOutcome(null);
 
+    let response: ApprovalResponse | undefined;
     try {
-      const response =
+      response =
         decision === "approve"
           ? await approveGeneration(record.generation_id, { decision: "approve" })
           : await rejectGeneration(record.generation_id, { decision: "reject" });
@@ -355,7 +369,10 @@ export default function GenerationReviewPanel({
         });
       } else {
         const statusMatches =
-          response.status === expectedStatus;
+          response.status === expectedStatus &&
+          response.documentation_target === record.documentation_target &&
+          (decision !== "approve" ||
+            confirmsFileUpdate(response.audit, record.generation_id, record.documentation_target));
         setOutcome({
           kind: statusMatches ? "success" : "error",
           title: statusMatches
@@ -386,22 +403,32 @@ export default function GenerationReviewPanel({
       if (!refreshed) {
         return;
       }
+      const responseConfirmed = response?.generation_id === record.generation_id &&
+        response.status === expectedStatus &&
+        response.documentation_target === record.documentation_target &&
+        (decision !== "approve" ||
+          confirmsFileUpdate(response.audit, record.generation_id, record.documentation_target));
+      if (responseConfirmed && refreshed.status === expectedStatus &&
+          refreshed.documentation_target === record.documentation_target &&
+          (decision !== "approve" ||
+            (confirmsFileUpdate(refreshed.audit, record.generation_id, record.documentation_target) &&
+              response?.audit?.documentation_hash_after === refreshed.audit?.documentation_hash_after &&
+              response?.audit?.documentation_hash_before === refreshed.audit?.documentation_hash_before))) {
+        if (decision === "approve") onApproved(refreshed);
+        else onRejected(refreshed);
+        return;
+      }
       if (refreshed.status === "approved" || refreshed.status === "rejected") {
         const auditResult = hashOutcome(refreshed.audit);
         setOutcome((current) => ({
           kind:
-            refreshed.status === expectedStatus
-              ? "success"
-              : current?.kind === "indeterminate"
+            current?.kind === "indeterminate"
                 ? "indeterminate"
                 : "error",
           title:
-            refreshed.status === expectedStatus
-              ? decision === "approve"
-                ? "Approval status verified"
-                : "Rejection status verified"
-              : "Persisted status differs from the requested action",
+            "The action response could not be verified",
           message: [
+            current?.message,
             `The persisted backend status is “${refreshed.status}”.`,
             `Target: ${refreshed.documentation_target}.`,
             auditResult,
@@ -427,14 +454,12 @@ export default function GenerationReviewPanel({
           current?.kind === "indeterminate"
             ? {
                 ...current,
-                message:
-                  "The backend record is still pending. The request outcome could not be confirmed; do not retry until you have reviewed the backend status.",
+                message: `${current.message} The backend record is still pending. Do not retry until you have reviewed the backend status.`,
               }
             : {
                 kind: "error",
                 title: "The decision did not change the persisted status",
-                message:
-                  "The generation remains pending. No automatic retry was made.",
+                message: `${current?.message ?? "The decision was not confirmed."} The generation remains pending. No automatic retry was made.`,
               }
         );
       } else {
@@ -456,6 +481,8 @@ export default function GenerationReviewPanel({
     } finally {
       if (operationId === requestId.current) {
         setIsOperating(false);
+        setActiveDecision(null);
+        submitting.current = false;
       }
     }
   }
@@ -561,7 +588,9 @@ export default function GenerationReviewPanel({
         {isOperating && (
           <p role="status" className="mt-3 flex items-center gap-2 text-sm text-cyan-900">
             <LoaderCircle aria-hidden="true" size={15} className="animate-spin" />
-            Submitting the explicit decision and checking its persisted status…
+            {activeDecision === "approve"
+              ? "Applying documentation update..."
+              : "Rejecting preview and checking its persisted status..."}
           </p>
         )}
         {operationError && (

@@ -1,11 +1,24 @@
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from timing import timed
 
 
 MAX_RECORDS = 100
 MAX_RECORD_BYTES = 3 * 1024 * 1024
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    try:
+        if not isinstance(value, str):
+            return None
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 @timed("sqlite.connect_and_schema")
@@ -58,24 +71,30 @@ def create_pending_record(
     connection = _connect(store_path)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            """
-            DELETE FROM documentation_generations
-            WHERE generation_id IN (
-                SELECT generation_id
-                FROM documentation_generations
-                WHERE status IN ('approved', 'rejected', 'stale', 'failed')
-                ORDER BY updated_at ASC
-                LIMIT MAX(0, (
-                    SELECT COUNT(*) FROM documentation_generations
-                ) - ?)
-            )
-            """,
-            (MAX_RECORDS - 1,)
-        )
         count = connection.execute(
             "SELECT COUNT(*) FROM documentation_generations"
         ).fetchone()[0]
+        completed = connection.execute(
+            """
+            SELECT generation_id, updated_at FROM documentation_generations
+            WHERE status IN ('approved', 'rejected', 'stale', 'failed')
+            """
+        ).fetchall()
+        def completion_order(row):
+            timestamp = parse_timestamp(row["updated_at"])
+            return (
+                timestamp is None,
+                timestamp or datetime.max.replace(tzinfo=timezone.utc),
+                row["generation_id"],
+            )
+
+        completed = sorted(completed, key=completion_order)
+        removable = completed[:max(0, count - MAX_RECORDS + 1)]
+        connection.executemany(
+            "DELETE FROM documentation_generations WHERE generation_id = ?",
+            [(row["generation_id"],) for row in removable],
+        )
+        count -= len(removable)
         if count >= MAX_RECORDS:
             raise ValueError(
                 "Pending generation storage is full; reject or resolve "
@@ -262,15 +281,55 @@ def list_audit_records(store_path: str | Path) -> list[dict]:
     try:
         rows = connection.execute(
             """
-            SELECT record_json FROM documentation_generations
-            WHERE status IN ('approved', 'rejected', 'stale', 'failed')
-            ORDER BY updated_at DESC
+            SELECT generation_id, repository_identity, documentation_target,
+                   created_at, record_json, status
+            FROM documentation_generations
             """
         ).fetchall()
+        history = []
+        for row in rows:
+            record = json.loads(row["record_json"])
+            audit = record.get("audit") or {
+                "event_type": "documentation_generation",
+                "generation_id": row["generation_id"],
+                **(
+                    {"repository": record["repository"]}
+                    if isinstance(record.get("repository"), str) else {}
+                ),
+                "repository_identity": row["repository_identity"],
+                "documentation_target": row["documentation_target"],
+                "timestamp": row["created_at"],
+            }
+            history.append({
+                **audit,
+                "status": row["status"],
+                "created_at": row["created_at"],
+                **(
+                    {"generation_mode": record["generation_mode"]}
+                    if record.get("generation_mode") else {}
+                ),
+            })
+        return history
+    finally:
+        connection.close()
+
+
+def approved_change_blocks(
+    store_path: str | Path, repository_identity: str, target: str, key: str
+) -> list[str]:
+    connection = _connect(store_path)
+    try:
+        rows = connection.execute(
+            """SELECT record_json FROM documentation_generations
+               WHERE repository_identity = ? AND documentation_target = ?
+               AND status = 'approved'""",
+            (repository_identity, target),
+        ).fetchall()
         return [
-            record["audit"]
+            record["change_block"]
             for row in rows
-            if (record := json.loads(row["record_json"])).get("audit")
+            if (record := json.loads(row["record_json"])).get("change_key") == key
+            and isinstance(record.get("change_block"), str)
         ]
     finally:
         connection.close()

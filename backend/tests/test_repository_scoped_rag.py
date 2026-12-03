@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import batch_response
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -643,7 +644,6 @@ def test_full_generation_uses_scoped_retrieved_context_and_bounded_fallback(
     )
 
     def model(prompt):
-        prompts.append(prompt)
         return (
             "**Purpose and behavior**\n"
             "Runs the implementation.\n\n"
@@ -652,7 +652,11 @@ def test_full_generation_uses_scoped_retrieved_context_and_bounded_fallback(
             "**Behavior**\n- Returns the computed value."
         )
 
-    monkeypatch.setattr(full_generator, "generate_response", model)
+    def generate(prompt):
+        prompts.append(prompt)
+        return batch_response(prompt, model)
+
+    monkeypatch.setattr(full_generator, "generate_response", generate)
 
     result = full_generator.generate_full_documentation(
         str(repository),

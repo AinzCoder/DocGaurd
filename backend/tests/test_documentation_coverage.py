@@ -64,7 +64,7 @@ def test_fully_documented_class_and_method(tmp_path):
     write_file(
         tmp_path,
         "API.md",
-        "## OrderService\n\n### getOrder(int id)\nReturns an order.\n"
+        "## OrderService\n\nOrder service description.\n\n### getOrder(int id)\nReturns an order.\n"
     )
 
     _, result = analyze_coverage(tmp_path)
@@ -131,7 +131,7 @@ def test_identically_named_methods_are_scoped_to_their_class(tmp_path):
     write_file(
         tmp_path,
         "API.md",
-        "## A\n### value()\n\n## B\n### value()\n"
+        "## A\nClass A description.\n### value()\n\n## B\nClass B description.\n### value()\n"
     )
 
     _, result = analyze_coverage(tmp_path)
@@ -361,6 +361,58 @@ def test_unreadable_documentation_is_reported_without_aborting(
 
     assert any(error["file"] == "broken.md" for error in result["errors"])
     assert result["summary"]["unsupported_method_count"] == 1
+
+
+def test_explicit_constructor_coverage_is_signature_aware(tmp_path):
+    write_file(
+        tmp_path,
+        "src/Book.java",
+        "package library;\n"
+        "class Book {\n"
+        "    Book() {}\n"
+        "    Book(String title) {}\n"
+        "}\n"
+    )
+    write_file(
+        tmp_path,
+        "API.md",
+        "#### class library.Book — `src/Book.java`\n"
+        "##### Constructor: Book()\n"
+        "##### Constructor: Book(String)\n"
+    )
+
+    _, result = analyze_coverage(tmp_path)
+
+    assert result["summary"]["documented_constructor_count"] == 2
+    assert result["summary"]["missing_constructor_count"] == 0
+    assert {
+        item["signature"]: item["coverage"]
+        for item in result["classes"][0]["constructors"]
+    } == {
+        "Book()": "documented",
+        "Book(String)": "documented"
+    }
+
+
+def test_missing_explicit_constructor_is_reported_without_inventing_default(
+    tmp_path
+):
+    write_file(
+        tmp_path,
+        "src/Book.java",
+        "package library;\nclass Book { Book(int id) {} }\n"
+    )
+    write_file(tmp_path, "API.md", "## library.Book\n")
+
+    _, result = analyze_coverage(tmp_path)
+
+    assert result["summary"]["constructor_count"] == 1
+    assert any(
+        item["finding_type"] == "missing_constructor_documentation"
+        and item.get("constructor_name") == "Book"
+        and item.get("signature") == "Book(int)"
+        for item in result["findings"]
+    )
 
 
 def test_full_endpoint_adds_documentation_analysis_without_writing_docs(

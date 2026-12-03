@@ -19,6 +19,8 @@ function ChangeDetails({ change }: { change: CodeChange }) {
     ["Parameter type", change.parameter_type],
     ["Old parameter type", change.old_parameter_type],
     ["New parameter type", change.new_parameter_type],
+    ["Previous type", change.old_type],
+    ["Current type", change.new_type],
     ["Reason", change.reason],
     ["Old return type", change.old_return_type],
     ["New return type", change.new_return_type],
