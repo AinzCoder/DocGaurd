@@ -109,6 +109,16 @@ describe("documentation completion", () => {
     expect(screen.getByText(/Deferred symbols: 2 classes, 3 methods, 1 constructors/)).toBeInTheDocument();
   });
 
+  it("identifies a persisted change suggestion and offers a return to suggestions", async () => {
+    vi.mocked(getGeneration).mockResolvedValue(record({
+      generation_mode: "change", generation_status: "partial", generation_plan: undefined,
+    }));
+    renderPage();
+    expect(await screen.findByText("Change suggestion")).toBeInTheDocument();
+    expect(screen.getByText("Partial generation coverage")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Review More Changes" })).toHaveAttribute("href", "/suggestions");
+  });
+
   it("retrieves the record and restores verified repository context after refresh", async () => {
     sessionStorage.setItem("docguard:completion-repository:generation-123", path);
     const first = renderPage("");

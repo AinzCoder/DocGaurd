@@ -108,10 +108,23 @@ succeeds. The developer must explicitly approve or reject it. Approval checks
 source, target and repository snapshot hashes before an atomic Markdown update;
 rejection does not modify the documentation file.
 
+For targeted maintenance, open Change Suggestions, explicitly analyze a Git
+comparison, and choose an actionable finding to generate a correction. The
+preview includes the existing document, correction and complete proposed
+Markdown. Handwritten content is preserved; removal notices are added rather
+than silently deleting sections. Edited or ambiguously mapped correction
+blocks require manual resolution. Legacy `/decision` approval and edit writes
+are disabled; use the protected preview workflow.
+
 After confirmed approval, the completion page displays the persisted audit,
 coverage status and approved Markdown. A bounded update can succeed while other
 symbols remain undocumented. The history page lists decisions; pending previews
-can be retrieved using their generation ID.
+are also listed, newest by creation time first, and can be retrieved using their
+generation ID. Records without a valid creation time appear after dated records.
+The generation store retains up to 100 records under normal operation. When a
+new preview needs space, it removes the oldest eligible completed records
+first; pending and processing previews are never removed by this cleanup. If
+active records fill the store, a new preview is refused until one is resolved.
 
 Groq rate limits apply to the account's remaining quota. Related symbols are
 batched where practical, and an existing nonempty overview is reused. The

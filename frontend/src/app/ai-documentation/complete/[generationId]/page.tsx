@@ -115,7 +115,7 @@ function CompletionContent({ generationId }: { generationId: string }) {
     ["Generated classes", String(record.generated_classes.length)],
     ["Generated methods", String(record.generated_methods.length)],
     ["Generated constructors", Array.isArray(record.generated_constructors) ? String(record.generated_constructors.length) : "Not available"],
-    ["Generation mode", record.generation_mode ?? "Not available"],
+    ["Generation mode", record.generation_mode === "change" ? "Change suggestion" : record.generation_mode ?? "Not available"],
     ["Documentation coverage", coverage],
   ];
 
@@ -159,6 +159,9 @@ function CompletionContent({ generationId }: { generationId: string }) {
           {showMarkdown ? "Hide Updated Documentation" : "View Updated Documentation"}
         </button>
         <Link href="/history" className="min-h-11 rounded-lg border border-slate-300 px-4 py-3 text-sm font-medium">View Generation History</Link>
+        {record.generation_mode === "change" && contextReady && (
+          <Link href="/suggestions" className="min-h-11 rounded-lg border border-slate-300 px-4 py-3 text-sm font-medium">Review More Changes</Link>
+        )}
         {contextReady && <>
           <Link href="/analysis" className="min-h-11 rounded-lg border border-slate-300 px-4 py-3 text-sm font-medium">Analyze Repository Again</Link>
           <Link href="/ai-documentation#generation-configuration" onClick={() => {

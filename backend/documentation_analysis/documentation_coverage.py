@@ -1040,13 +1040,14 @@ def find_documentation_mapping(
     class_name: str,
     method_name: str | None = None,
     parameter_types: tuple[str, ...] | None = None,
-    source_file: str | None = None
+    source_file: str | None = None,
+    package: str | None = None
 ) -> dict:
     documents, _, errors = _load_documentation(
         repository_path,
         documentation_files
     )
-    class_info = {"name": class_name, "package": None}
+    class_info = {"name": class_name, "package": package}
     classes = [{"class": class_info, "file": {"file": source_file or ""}}]
     sections = _class_sections(
         documents,

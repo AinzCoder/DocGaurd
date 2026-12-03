@@ -355,6 +355,17 @@ export interface GenerationAudit {
   failure_reason: string | null;
 }
 
+export interface ChangeGeneratedSymbol {
+  source_file: string;
+  package: string | null;
+  class: string;
+  method: string | null;
+  signature: string;
+  old_signature: string;
+  start_line: number | null;
+  end_line: number | null;
+}
+
 export interface GenerationRecord {
   generation_id: string;
   repository: string;
@@ -362,10 +373,10 @@ export interface GenerationRecord {
   documentation_target: string;
   generated_markdown: string;
   preview_format?: "merged_v1" | "legacy_fragment";
-  generated_classes: GeneratedClass[];
-  generated_methods: GeneratedMethod[];
+  generated_classes: Array<GeneratedClass | ChangeGeneratedSymbol>;
+  generated_methods: Array<GeneratedMethod | ChangeGeneratedSymbol>;
   generated_constructors?: GeneratedConstructor[];
-  generation_mode?: "full" | "missing";
+  generation_mode?: "full" | "missing" | "change";
   generation_plan?: GenerationPlan;
   repository_overview: string | null;
   ambiguous_documentation_mappings: DocumentationFinding[];
@@ -377,6 +388,10 @@ export interface GenerationRecord {
   status: ApprovalStatus;
   failure_reason?: string | null;
   audit?: GenerationAudit;
+  existing_markdown?: string;
+  proposed_correction?: string;
+  change?: CodeChange;
+  drift_reason?: string | null;
 }
 
 export interface GenerationDecisionRequest {

@@ -16,7 +16,9 @@ def generate_update_for_change(
     code: str,
     developer_comment: str | None = None,
     repository_path: str | None = None,
-    source_file: str | None = None
+    source_file: str | None = None,
+    symbol_kind: str = "method",
+    require_context: bool = False
 ):
     index_summary = None
     if repository_path:
@@ -38,6 +40,11 @@ def generate_update_for_change(
         repository_path=repository_path,
         source_file=source_file
     )
+    if require_context and (
+        not rag_context.get("available")
+        or (index_summary or {}).get("errors")
+    ):
+        raise ValueError("Repository documentation retrieval is unavailable.")
 
     documentation_parts = []
 
@@ -60,7 +67,8 @@ def generate_update_for_change(
         change_type=change_type,
         code=code,
         documentation=documentation,
-        developer_comment=developer_comment
+        developer_comment=developer_comment,
+        symbol_kind=symbol_kind,
     )
 
     target_documentation = None

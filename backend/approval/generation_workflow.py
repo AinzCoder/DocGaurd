@@ -73,6 +73,7 @@ def _audit_entry(
         "repository_identity": record["repository_identity"],
         "documentation_target": record["documentation_target"],
         "status": status,
+        **({"generation_mode": record["generation_mode"]} if record.get("generation_mode") else {}),
         "timestamp": _now(),
         "source_hashes": record.get("source_hashes", {}),
         "documentation_hash_before": target_hash_before,

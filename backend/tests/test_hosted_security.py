@@ -137,6 +137,10 @@ def test_suggestion_and_legacy_decision_require_workspace_ownership(hosted):
         "class_name": "Example", "method_name": "run", "decision": "reject",
     }
     assert client.post("/suggest", headers=bob, json=suggestion).status_code == 404
+    assert client.post("/documentation/generate/change", headers=bob, json={
+        "repository_id": repository_id, "mode": "working_tree",
+        "file": "Example.java", "change": {"type": "method_added"},
+    }).status_code == 404
     assert client.post("/decision", headers=bob, json=decision).status_code == 404
     assert client.post("/decision", headers=headers(key), json=decision).status_code == 403
 
@@ -180,6 +184,30 @@ def test_approval_and_history_require_workspace_owner(hosted):
     assert (path / "README.md").is_file()
     assert len(client.get("/history", headers=alice).json()["history"]) == 1
     assert client.get("/history", headers=bob).json()["history"] == []
+
+
+def test_pending_history_is_limited_to_owned_workspaces(hosted):
+    client, root, key = hosted
+    alice_id, alice_path = workspace(root)
+    bob_id, bob_path = workspace(root, subject="bob")
+    for generation_id, repository_id, path in [
+        ("alice-pending", alice_id, alice_path),
+        ("bob-pending", bob_id, bob_path),
+    ]:
+        create_pending_record(main.GENERATION_STORE_PATH, {
+            "generation_id": generation_id,
+            "repository": "Example",
+            "repository_identity": get_repository_identity(path),
+            "workspace_id": repository_id,
+            "repository_path": str(path),
+            "documentation_target": "README.md",
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    alice_history = client.get("/history", headers=headers(key)).json()["history"]
+    bob_history = client.get("/history", headers=headers(key, sub="bob")).json()["history"]
+    assert [item["generation_id"] for item in alice_history] == ["alice-pending"]
+    assert [item["generation_id"] for item in bob_history] == ["bob-pending"]
+    assert str(alice_path) not in str(alice_history)
 
 
 def test_hosted_generation_and_approval_share_workspace(hosted, monkeypatch):

@@ -16,7 +16,9 @@ type HistoryEntry = {
   class_name?: string;
   method_name?: string;
   documentation?: string | null;
-  timestamp?: string;
+  generation_mode?: string;
+  created_at?: unknown;
+  timestamp?: unknown;
 };
 
 function isHistoryEntry(value: unknown): value is HistoryEntry {
@@ -27,9 +29,16 @@ function isHistoryEntry(value: unknown): value is HistoryEntry {
   return [
     "event_type", "status", "decision", "generation_id", "repository",
     "repository_path", "documentation_target", "documentation_file",
-    "class_name", "method_name", "timestamp",
+    "class_name", "method_name", "generation_mode",
   ].every((key) => entry[key] === undefined || typeof entry[key] === "string")
     && (entry.documentation === undefined || entry.documentation === null || typeof entry.documentation === "string");
+}
+
+function historyTime(item: HistoryEntry): string {
+  const value = "created_at" in item ? item.created_at : item.timestamp;
+  if (typeof value !== "string" || !value) return "Time unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Time unavailable" : date.toLocaleString();
 }
 
 export default function HistoryPage() {
@@ -65,7 +74,7 @@ export default function HistoryPage() {
       <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight">History</h1>
-          <p className="mt-2 text-sm text-slate-600">Decisions across all repositories.</p>
+          <p className="mt-2 text-sm text-slate-600">Generation records and decisions across all repositories.</p>
         </div>
         <button type="button" onClick={fetchHistory} disabled={loading} className="min-h-11 rounded-lg border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Refresh</button>
       </header>
@@ -74,19 +83,20 @@ export default function HistoryPage() {
         <p role="status" className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">Loading history…</p>
       ) : !error && history.length === 0 ? (
         <section className="rounded-xl border border-dashed border-slate-300 bg-white p-6">
-          <h2 className="font-semibold">No decisions yet</h2>
+          <h2 className="font-semibold">No history yet</h2>
           <Link href="/ai-documentation" className="mt-3 inline-block text-sm font-semibold text-cyan-800 hover:underline">Generate a preview</Link>
         </section>
       ) : (
-        <section aria-label="Decision history" className="space-y-3">
-          {[...history].reverse().map((item, index) => (
-            <article key={`${item.generation_id ?? item.timestamp ?? "entry"}-${index}`} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+        <section aria-label="Generation and decision history" className="space-y-3">
+          {history.map((item, index) => (
+            <article key={`${item.generation_id ?? "entry"}-${index}`} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap justify-between gap-3">
                 <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold capitalize text-slate-700">{item.status ?? item.decision ?? "Unknown status"}</span>
-                <time className="text-xs text-slate-500">{item.timestamp ? new Date(item.timestamp).toLocaleString() : "Time unavailable"}</time>
+                <time className="text-xs text-slate-500">{historyTime(item)}</time>
               </div>
               <p className="mt-4 break-all text-sm font-medium">{item.repository_path ?? item.repository ?? "Repository unavailable"}</p>
               <p className="mt-1 break-all text-sm text-slate-600">{item.documentation_target ?? item.documentation_file ?? "Target unavailable"}</p>
+              {item.generation_mode && <p className="mt-1 text-sm text-slate-600">Mode: {item.generation_mode === "change" ? "Change suggestion" : item.generation_mode}</p>}
               {item.class_name && <p className="mt-1 text-sm text-slate-600">{item.class_name}{item.method_name ? `.${item.method_name}` : ""}</p>}
               {item.generation_id && (
                 <p className="mt-3 break-all font-mono text-xs text-slate-500">Generation ID: {item.generation_id}</p>
