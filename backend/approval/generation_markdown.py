@@ -6,8 +6,10 @@ from pathlib import Path
 
 from documentation_analysis.documentation_coverage import (
     _class_title_matches,
+    _description_has_content,
+    _is_constructor_heading_scope,
     _is_method_heading_scope,
-    _plain_heading,
+    _parse_headings,
     _signature_parameter_types
 )
 
@@ -17,35 +19,7 @@ class AmbiguousDocumentationMapping(ValueError):
 
 
 def _headings(content: str) -> list[dict]:
-    result = []
-    fence_character = None
-    fence_length = 0
-    offset = 0
-    for line_number, line in enumerate(content.splitlines(keepends=True), 1):
-        fence = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
-        if fence:
-            marker = fence.group(1)
-            if fence_character is None:
-                fence_character = marker[0]
-                fence_length = len(marker)
-            elif marker[0] == fence_character and len(marker) >= fence_length:
-                fence_character = None
-                fence_length = 0
-        elif fence_character is None:
-            match = re.match(
-                r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*(?:\r?\n)?$",
-                line
-            )
-            if match:
-                result.append({
-                    "level": len(match.group(1)),
-                    "title": _plain_heading(match.group(2)),
-                    "line": line_number,
-                    "start": offset,
-                    "end": offset + len(line)
-                })
-        offset += len(line)
-    return result
+    return _parse_headings(content, "")
 
 
 def _class_heading_matches(title: str, class_item: dict) -> bool:
@@ -65,6 +39,15 @@ def _class_heading_matches(title: str, class_item: dict) -> bool:
         {"name": class_name, "package": package_name},
         class_item.get("source_file", "")
     )
+
+
+def _heading_prefix_start(content: str, heading_start: int) -> int:
+    match = re.search(
+        r"(?s)(?:[ \t\r\n]*(?:<!-- docguard:symbol:[0-9a-f]{16} -->|"
+        r'<a id="(?:source|class)-[0-9a-f]{16}"></a>))+[ \t\r\n]*$',
+        content[:heading_start]
+    )
+    return match.start() if match else heading_start
 
 
 def _class_section(
@@ -91,7 +74,7 @@ def _class_section(
             heading["start"] > class_heading["start"]
             and heading["level"] <= class_heading["level"]
         ):
-            section_end = heading["start"]
+            section_end = _heading_prefix_start(content, heading["start"])
             break
     children = [
         heading for heading in headings
@@ -229,9 +212,13 @@ def _anchor_id(prefix: str, identity: dict) -> str:
     return f"{prefix}-{digest}"
 
 
-def _ensure_toc(content: str, class_items: list[dict]) -> str:
+def _ensure_toc(content: str, class_items: list[dict], source_files: list[dict] | None = None) -> str:
     source_references = {}
     class_references = {}
+    for item in source_files or []:
+        source_file = item["source_file"].replace("\\", "/")
+        source_anchor = _anchor_id("source", {"source_file": source_file, "kind": "source_file"})
+        source_references[source_file] = f"- [`{source_file}`](#{source_anchor})"
     for item in class_items:
         source_file = item.get("source_file", "").replace("\\", "/")
         class_name = item.get("class", "")
@@ -282,13 +269,13 @@ def _ensure_toc(content: str, class_items: list[dict]) -> str:
             ),
             None
         )
-        if source_match is not None and source_anchor not in content:
+        if source_match is not None and f'<a id="{source_anchor}"></a>' not in content:
             content = (
                 content[:source_match["start"]]
                 + f'<a id="{source_anchor}"></a>\n'
                 + content[source_match["start"]:]
             )
-        elif source_match is None and source_anchor not in content:
+        elif source_match is None and f'<a id="{source_anchor}"></a>' not in content:
             class_heading, _, _ = _class_section(
                 content,
                 {
@@ -327,7 +314,7 @@ def _ensure_toc(content: str, class_items: list[dict]) -> str:
                 "parameter_types": []
             }
         class_anchor = _anchor_id("class", class_identity)
-        if class_heading is not None and class_anchor not in content:
+        if class_heading is not None and f'<a id="{class_anchor}"></a>' not in content:
             content = (
                 content[:class_heading["start"]]
                 + f'<a id="{class_anchor}"></a>\n'
@@ -342,6 +329,16 @@ def _ensure_toc(content: str, class_items: list[dict]) -> str:
         ),
         None
     )
+    toc_lines = ["<!-- docguard:toc:start -->"]
+    for source_file in sorted(source_references):
+        toc_lines.append(source_references[source_file])
+        toc_lines.extend(
+            class_references[key]
+            for key in sorted(class_references)
+            if key[0] == source_file
+        )
+    toc_lines.append("<!-- docguard:toc:end -->")
+    managed_toc = "\n".join(toc_lines)
     if toc_heading is None:
         title_heading = next(
             (
@@ -350,15 +347,20 @@ def _ensure_toc(content: str, class_items: list[dict]) -> str:
             ),
             None
         )
-        toc_lines = []
-        for source_file in sorted(source_references):
-            toc_lines.append(source_references[source_file])
-            toc_lines.extend(
-                class_references[key]
-                for key in sorted(class_references)
-                if key[0] == source_file
-            )
-        toc_block = "## Table of Contents\n\n" + "\n".join(toc_lines)
+        toc_block = "## Table of Contents\n\n" + managed_toc
+        overview_heading = next((
+            heading for heading in _headings(content)
+            if heading["level"] == 2 and heading["title"].casefold() == "overview"
+        ), None)
+        if overview_heading is not None:
+            insertion = next((
+                heading["start"] for heading in _headings(content)
+                if heading["start"] > overview_heading["start"] and heading["level"] <= 2
+            ), len(content))
+            return (
+                content[:insertion].rstrip() + "\n\n" + toc_block + "\n\n"
+                + content[insertion:].lstrip("\r\n")
+            ).rstrip() + "\n"
         if title_heading is None:
             return _append_block(content, toc_block)
         return (
@@ -378,23 +380,21 @@ def _ensure_toc(content: str, class_items: list[dict]) -> str:
             existing_section_end = heading["start"]
             break
     existing_section = content[toc_heading["end"]:existing_section_end]
-    missing_lines = []
-    for source_file in sorted(source_references):
-        source_reference = source_references[source_file]
-        if source_reference not in existing_section:
-            missing_lines.append(source_reference)
-        missing_lines.extend(
-            class_references[key]
-            for key in sorted(class_references)
-            if key[0] == source_file
-            and class_references[key] not in existing_section
-        )
-    if not missing_lines:
-        return content
+    existing_section = re.sub(
+        r"(?ms)^[ \t]*<!-- docguard:toc:start -->.*?"
+        r"^[ \t]*<!-- docguard:toc:end -->[ \t]*\r?\n?",
+        "", existing_section
+    )
+    legacy_lines = set(source_references.values()) | set(class_references.values())
+    existing_section = "\n".join(
+        line for line in existing_section.splitlines() if line not in legacy_lines
+    )
+    preserved = existing_section.strip()
     return (
-        content[:existing_section_end].rstrip()
-        + "\n"
-        + "\n".join(missing_lines)
+        content[:toc_heading["end"]].rstrip()
+        + "\n\n"
+        + (preserved + "\n\n" if preserved else "")
+        + managed_toc
         + "\n\n"
         + content[existing_section_end:].lstrip("\r\n")
     )
@@ -418,7 +418,7 @@ def _append_source_file_section(content: str, source_file: str) -> str:
                 "kind": "source_file"
             }
         )
-        if anchor not in content:
+        if f'<a id="{anchor}"></a>' not in content:
             return (
                 content[:heading["start"]]
                 + f'<a id="{anchor}"></a>\n'
@@ -481,7 +481,7 @@ def _has_constructor_heading(
             continue
         while ancestors and ancestors[-1]["level"] >= heading["level"]:
             ancestors.pop()
-        if not _is_method_heading_scope(ancestors):
+        if not _is_constructor_heading_scope(ancestors):
             ancestors.append(heading)
             continue
         title = heading["title"]
@@ -546,6 +546,8 @@ def _source_line(item: dict) -> str:
     end_line = item.get("end_line")
     if start_line is None or end_line is None:
         return f"- `{item.get('source_file')}`"
+    if start_line == end_line:
+        return f"- `{item.get('source_file')}` line {start_line}"
     return (
         f"- `{item.get('source_file')}` lines "
         f"{start_line}–{end_line}"
@@ -600,7 +602,7 @@ def _append_class_section(content: str, class_item: dict) -> str:
             heading["start"] > file_heading["start"]
             and heading["level"] <= file_heading["level"]
         ):
-            section_end = heading["start"]
+            section_end = _heading_prefix_start(content, heading["start"])
             break
     package_label = class_item.get("package") or "(default package)"
     file_body = content[file_heading["end"]:section_end]
@@ -620,7 +622,7 @@ def _append_class_section(content: str, class_item: dict) -> str:
                 heading["start"] > file_heading["start"]
                 and heading["level"] <= file_heading["level"]
             ):
-                section_end = heading["start"]
+                section_end = _heading_prefix_start(content, heading["start"])
                 break
     package = class_item.get("package")
     class_name = class_item.get("class", "")
@@ -663,29 +665,121 @@ def _append_class_section(content: str, class_item: dict) -> str:
     return prefix + "\n\n" + class_block + "\n"
 
 
+def _ensure_source_package(content: str, item: dict) -> str:
+    source_file = item["source_file"]
+    content = _append_source_file_section(content, source_file)
+    title = f"Source file: {source_file}"
+    headings = _headings(content)
+    heading = next(h for h in headings if h["level"] == 3 and h["title"] == title)
+    end = next((
+        h["start"] for h in headings
+        if h["start"] > heading["start"] and h["level"] <= 3
+    ), len(content))
+    if "**Package:**" not in content[heading["end"]:end]:
+        package = item.get("package") or "(default package)"
+        content = content[:heading["end"]] + f"\n**Package:** `{package}`\n" + content[heading["end"]:]
+    return content
+
+
+def _group_existing_classes(content: str, class_items: list[dict]) -> str:
+    for item in sorted(class_items, key=lambda value: (
+        value.get("source_file") or "", value.get("class") or ""
+    )):
+        if not item.get("mapping_files"):
+            continue
+        heading, children, section_end = _class_section(content, item)
+        if heading is None:
+            raise AmbiguousDocumentationMapping(
+                f"Existing class section for '{item.get('class')}' was not found."
+            )
+        source_title = f"Source file: {item['source_file']}"
+        preceding = [
+            h for h in _headings(content)
+            if h["start"] < heading["start"] and h["level"] <= 3
+        ]
+        if preceding and preceding[-1]["level"] == 3 and preceding[-1]["title"] == source_title:
+            continue
+        delta = 4 - heading["level"]
+        if any(child["level"] + delta > 6 for child in children):
+            raise AmbiguousDocumentationMapping(
+                f"Class '{item['class']}' contains headings too deep to group safely."
+            )
+        block_start = _heading_prefix_start(content, heading["start"])
+        block = content[block_start:section_end]
+        for child in reversed([heading] + children):
+            start = child["start"] - block_start
+            end = child["end"] - block_start
+            original = block[start:end]
+            block = block[:start] + re.sub(
+                r"^(\s{0,3})#{1,6}", r"\1" + "#" * (child["level"] + delta),
+                original, count=1
+            ) + block[end:]
+        content = content[:block_start] + content[section_end:]
+        source_anchor = _anchor_id("source", {
+            "source_file": item["source_file"].replace("\\", "/"),
+            "kind": "source_file"
+        })
+        block = block.replace(f'<a id="{source_anchor}"></a>\n', "")
+        if not any(h["title"] == source_title for h in _headings(content)):
+            content = content.replace(f'<a id="{source_anchor}"></a>\n', "")
+        content = _append_source_file_section(content, item["source_file"])
+        file_heading = next(h for h in _headings(content) if h["level"] == 3 and h["title"] == source_title)
+        file_end = next((
+            _heading_prefix_start(content, h["start"]) for h in _headings(content)
+            if h["start"] > file_heading["start"] and h["level"] <= 3
+        ), len(content))
+        if "**Package:**" not in content[file_heading["end"]:file_end]:
+            package = item.get("package") or "(default package)"
+            content = content[:file_heading["end"]] + f"\n**Package:** `{package}`\n" + content[file_heading["end"]:]
+            file_end += len(f"\n**Package:** `{package}`\n")
+        content = content[:file_end].rstrip() + "\n\n" + block.strip() + "\n\n" + content[file_end:].lstrip("\r\n")
+    return content
+
+
+def _overview_section(content: str) -> tuple[dict | None, bool]:
+    headings = _headings(content)
+    for index, heading in enumerate(headings):
+        if heading["level"] == 2 and heading["title"].strip().casefold() == "overview":
+            end = next(
+                (item["start"] for item in headings[index + 1:] if item["level"] <= 2),
+                len(content)
+            )
+            text = re.sub(r"<!--.*?-->", "", content[heading["end"]:end], flags=re.S)
+            text = re.sub(r"(?m)^\s{0,3}#{1,6}\s+.*$", "", text)
+            return heading, bool(re.search(r"[^\W_]", text))
+    return None, False
+
+
 def merge_generated_documentation(
     existing_content: str,
     record: dict
 ) -> str:
+    _parse_headings(existing_content, "", require_closed=True)
     content = existing_content
     if not content.strip():
         content = "# Repository Documentation\n"
 
     overview = record.get("repository_overview")
-    if overview and not any(
-        heading["level"] == 2
-        and heading["title"].strip().lower() == "overview"
-        for heading in _headings(content)
-    ):
-        content = _append_block(
-            content,
-            f"## Overview\n\n{overview.strip()}"
-        )
+    overview_heading, has_overview = _overview_section(content)
+    if overview and not has_overview:
+        if overview_heading is None:
+            content = _append_block(content, f"## Overview\n\n{overview.strip()}")
+        else:
+            end = overview_heading["end"]
+            content = content[:end] + "\n" + overview.strip() + "\n" + content[end:]
 
     generated_classes = record.get("generated_classes", [])
     generated_methods = record.get("generated_methods", [])
     generated_constructors = record.get("generated_constructors", [])
-    for item in generated_classes + generated_methods + generated_constructors:
+    target_classes = record.get("target_classes", [])
+    content = _group_existing_classes(content, target_classes)
+    source_files = record.get("target_source_files", [])
+    for item in sorted(source_files, key=lambda value: value["source_file"]):
+        source_path = Path(item["source_file"])
+        if source_path.is_absolute() or ".." in source_path.parts:
+            raise ValueError("Source file path must be repository-relative.")
+        content = _ensure_source_package(content, item)
+    for item in target_classes + generated_classes + generated_methods + generated_constructors:
         source_file = item.get("source_file")
         if (
             not source_file
@@ -829,7 +923,7 @@ def merge_generated_documentation(
                 f"Unable to create a section for class '{class_name}'."
             )
 
-        if class_item.get("description"):
+        if class_item.get("description") and class_item.get("coverage") != "documented":
             first_child_start = min(
                 (
                     heading["start"]
@@ -841,7 +935,7 @@ def merge_generated_documentation(
             class_description = content[
                 class_heading["end"]:first_child_start
             ]
-            if not class_description.strip():
+            if not _description_has_content(class_description):
                 content = _insert_class_description(
                     content,
                     class_heading,
@@ -853,38 +947,10 @@ def merge_generated_documentation(
                     class_item
                 )
 
-        new_methods = [
-            method for method in methods
-            if not _has_method_heading(
-                content,
-                class_heading,
-                class_children,
-                section_end,
-                method,
-                class_item
-            )
-        ]
-        new_methods.sort(
-            key=lambda item: (
-                item.get("start_line") or 0,
-                item.get("signature") or ""
-            )
-        )
-        if new_methods:
-            content = _append_symbols(
-                content,
-                class_heading,
-                section_end,
-                new_methods,
-                "method"
-            )
-        class_heading, class_children, section_end = _class_section(
-            content,
-            class_item
-        )
         new_constructors = [
             constructor for constructor in constructors
-            if not _has_constructor_heading(
+            if constructor.get("coverage") != "documented"
+            and not _has_constructor_heading(
                 class_heading,
                 class_children,
                 constructor,
@@ -898,16 +964,36 @@ def merge_generated_documentation(
             )
         )
         if new_constructors:
+            first_member = next((
+                child for child in class_children
+                if child["level"] == class_heading["level"] + 1
+                and child["title"].casefold() not in {"description", "overview"}
+            ), None)
+            insertion = (
+                _heading_prefix_start(content, first_member["start"])
+                if first_member else section_end
+            )
             content = _append_symbols(
                 content,
                 class_heading,
-                section_end,
+                insertion,
                 new_constructors,
                 "constructor"
             )
+        class_heading, class_children, section_end = _class_section(content, class_item)
+        new_methods = [
+            method for method in methods
+            if method.get("coverage") != "documented"
+            and not _has_method_heading(
+                content, class_heading, class_children, section_end, method, class_item
+            )
+        ]
+        new_methods.sort(key=lambda item: (item.get("start_line") or 0, item.get("signature") or ""))
+        if new_methods:
+            content = _append_symbols(content, class_heading, section_end, new_methods, "method")
 
     toc_classes = {}
-    for item in generated_classes + generated_methods + generated_constructors:
+    for item in target_classes + generated_classes + generated_methods + generated_constructors:
         key = (item.get("source_file"), item.get("class"))
         toc_classes.setdefault(key, item)
     content = _ensure_toc(
@@ -923,7 +1009,8 @@ def merge_generated_documentation(
                 toc_classes.items(),
                 key=lambda entry: (entry[0][0] or "", entry[0][1] or "")
             )
-        ]
+        ],
+        source_files
     )
 
     result = content.rstrip() + "\n"

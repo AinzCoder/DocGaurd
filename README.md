@@ -43,6 +43,9 @@ py -3.13 -m venv .venv
 Copy-Item backend\.env.example backend\.env
 ```
 
+For an existing environment, use its verified Python interpreter instead of
+creating `.venv`; do not assume `backend\venv` is the active environment.
+
 Set `GROQ_API_KEY` in `backend\.env` or the backend process environment.
 Process environment values take precedence. The example contains only variables
 used by the application:
@@ -89,23 +92,44 @@ embedded at build time, so rebuild the frontend after changing them.
 
 ## Analysis, RAG and review
 
-In explicitly enabled local mode, select a repository path accessible to the backend and run analysis explicitly.
-DocGuard reads Java source and Markdown, computes coverage, and reports drift
-using Git changes. Analysis does not call an LLM or build the RAG index.
+In explicitly enabled local mode, enter a repository path accessible to the
+backend. The registered-repositories interface can save an existing local Git
+repository for later selection. Run full analysis to scan Java and calculate
+documentation coverage, or select working-tree or commit comparison (with an
+optional base commit) to report change-linked drift. Analysis does not call an
+LLM or build the RAG index.
 
-For a preview, local RAG indexes documentation when context is needed. It
-skips unchanged files and reuses unchanged chunks in changed files. The model
-is loaded lazily once per backend process; its first load can be slow. Groq
-generates the preview; a pending SQLite record is saved only when generation
+The RAG page can explicitly index the selected repository's Markdown and inspect
+index status. For a preview, local RAG also indexes documentation when context
+is needed. It skips unchanged files and reuses unchanged chunks in changed files.
+The model is loaded lazily once per backend process; its first load can be slow.
+Groq generates the preview; a pending SQLite record is saved only when generation
 succeeds. The developer must explicitly approve or reject it. Approval checks
-source and target SHA256 hashes before an atomic Markdown update.
+source, target and repository snapshot hashes before an atomic Markdown update;
+rejection does not modify the documentation file.
 
-Groq rate limits apply to the account's remaining quota. A preview may make
-one request per missing class and selected method, plus one for an enabled
-overview. Start with one method and disable the overview if rate-limited.
-Temporary 429 errors receive at most one bounded retry; daily limits are not
-retried automatically. Repository scanning and local RAG operations cannot
-be interrupted by the generation deadline.
+After confirmed approval, the completion page displays the persisted audit,
+coverage status and approved Markdown. A bounded update can succeed while other
+symbols remain undocumented. The history page lists decisions; pending previews
+can be retrieved using their generation ID.
+
+Groq rate limits apply to the account's remaining quota. Related symbols are
+batched where practical, and an existing nonempty overview is reused. The
+generation API accepts `max_methods` in Missing or Full mode. When set, it
+generates the selected methods and any needed parent descriptions, while
+deferring unrelated classes and all constructors. Deferred coverage is
+reported in `generation_plan` and the result is partial. Omitting the limit
+retains complete-generation behavior. The API's request and token estimates
+are conservative planning estimates, not measured provider usage; retries
+are excluded. The input estimate uses a per-symbol allowance and source-file
+size, rather than the constructed prompt's token count. Actual provider usage,
+when returned, is logged separately.
+
+Temporary 429 errors receive bounded retries; daily limits are not retried
+automatically. Repository scanning and local RAG operations cannot be
+interrupted by the generation deadline. The frontend offers an optional
+method limit in either mode and displays the returned plan, deferred counts,
+and estimated budgets alongside the preview.
 
 ## Testing
 

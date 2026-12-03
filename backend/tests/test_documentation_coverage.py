@@ -64,7 +64,7 @@ def test_fully_documented_class_and_method(tmp_path):
     write_file(
         tmp_path,
         "API.md",
-        "## OrderService\n\n### getOrder(int id)\nReturns an order.\n"
+        "## OrderService\n\nOrder service description.\n\n### getOrder(int id)\nReturns an order.\n"
     )
 
     _, result = analyze_coverage(tmp_path)
@@ -131,7 +131,7 @@ def test_identically_named_methods_are_scoped_to_their_class(tmp_path):
     write_file(
         tmp_path,
         "API.md",
-        "## A\n### value()\n\n## B\n### value()\n"
+        "## A\nClass A description.\n### value()\n\n## B\nClass B description.\n### value()\n"
     )
 
     _, result = analyze_coverage(tmp_path)

@@ -18,6 +18,7 @@ class Method:
     body: str | None = None
     start_line: int | None = None
     end_line: int | None = None
+    parameter_descriptions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -33,6 +34,7 @@ class Constructor:
     end_line: int | None = None
     modifiers: list[str] = field(default_factory=list)
     compact: bool = False
+    parameter_descriptions: dict[str, str] = field(default_factory=dict)
 
     @property
     def signature(self) -> str:

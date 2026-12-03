@@ -1,9 +1,11 @@
 import sys
 import re
+import json
 from pathlib import Path
 
 import pytest
 import requests
+from conftest import batch_response
 from git import Repo
 from fastapi.testclient import TestClient
 
@@ -76,8 +78,7 @@ def valid_method_markdown():
 def mock_model(monkeypatch, response=None):
     prompts = []
 
-    def generate(prompt):
-        prompts.append(prompt)
+    def single_response(prompt):
         if response is not None:
             return response(prompt) if callable(response) else response
         if "repository overview" in prompt:
@@ -85,6 +86,10 @@ def mock_model(monkeypatch, response=None):
         if "Java class" in prompt:
             return "Implements the source-backed operations listed below."
         return valid_method_markdown()
+
+    def generate(prompt):
+        prompts.append(prompt)
+        return batch_response(prompt, single_response)
 
     monkeypatch.setattr(generator, "generate_response", generate)
     return prompts
@@ -112,7 +117,7 @@ def test_generates_one_undocumented_method_from_actual_source(
         "    }\n"
         "}\n"
     )
-    write_file(tmp_path, "API.md", "## A\n")
+    write_file(tmp_path, "API.md", "## A\n\nExisting class description.\n")
     prompts = mock_model(monkeypatch)
 
     result = generate(tmp_path)
@@ -162,15 +167,22 @@ def test_generation_without_retrieval_does_not_index(tmp_path, monkeypatch, incl
     assert result["retrieval"]["query_count"] == 0
 
 
+def test_empty_generation_does_not_require_provider_budget_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROQ_MAX_COMPLETION_TOKENS", "invalid")
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete"
+    assert result["generation_plan"]["estimated_primary_requests"]["maximum"] == 0
+
+
 def test_multiple_method_retrievals_initialize_index_once(tmp_path, monkeypatch):
     write_file(tmp_path, "A.java", "class A { int first() { return 1; } int second() { return 2; } }")
-    write_file(tmp_path, "API.md", "## A\n")
+    write_file(tmp_path, "API.md", "## A\n\nExisting class description.\n")
     mock_model(monkeypatch)
     calls = []
     monkeypatch.setattr(generator, "index_repository_documentation", lambda _path: calls.append(1) or {})
     result = generate(tmp_path)
     assert len(result["generated_methods"]) == 2
-    assert result["retrieval"]["query_count"] == 2
+    assert result["retrieval"]["query_count"] == 1
     assert calls == [1]
 
 
@@ -219,13 +231,11 @@ def test_class_context_uses_supported_methods_not_fields_or_constructors(
 
     generate(tmp_path)
 
-    class_prompt = next(
-        prompt for prompt in prompts
-        if "Write factual Markdown documentation for this Java class" in prompt
-    )
-    assert "private String secret" not in class_prompt
-    assert "A(String secret)" not in class_prompt
-    assert "String value()" in class_prompt
+    class_prompt = next(prompt for prompt in prompts if "BATCH_INPUT_JSON:\n" in prompt)
+    class_source = json.loads(class_prompt.split("BATCH_INPUT_JSON:\n", 1)[1])["class_source"]
+    assert "private String secret" not in class_source
+    assert "A(String secret)" not in class_source
+    assert "String value()" in class_source
 
 
 def test_overloaded_methods_keep_distinct_signatures(tmp_path, monkeypatch):
@@ -249,13 +259,214 @@ def test_overloaded_methods_keep_distinct_signatures(tmp_path, monkeypatch):
     assert result["generated_markdown"].count("##### Method: `find(") == 2
 
 
+def test_structured_batches_keep_interfaces_overloads_and_constructors(tmp_path, monkeypatch):
+    write_file(
+        tmp_path, "Types.java",
+        "interface Runner {\n"
+        "  int run(int input);\n"
+        "  int run(String text);\n"
+        "}\n"
+        "class Task {\n"
+        "  int count;\n"
+        "  Task(int count) { this.count = count; }\n"
+        "  int work(int input) { return input + count; }\n"
+        "}\n"
+    )
+    write_file(tmp_path, "API.md", "")
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        symbols = []
+        for item in batch["symbols"]:
+            parameters = "\n".join(f"- {p['name']}: The supplied value." for p in item["parameters"])
+            documentation = (
+                "A source-backed type." if item["kind"] == "class" else
+                "**Purpose and behavior**\nDescribes the declaration.\n\n"
+                f"**Parameters**\n{parameters or '- None.'}\n\n"
+                "**Returns**\n- The declared result.\n\n"
+                "**Behavior**\nUses the provided source."
+            )
+            symbols.append({"id": item["id"], "documentation": documentation})
+        return json.dumps({"symbols": symbols})
+
+    monkeypatch.setattr(generator, "generate_response", model)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    assert len(prompts) == 2
+    assert result["retrieval"]["query_count"] == 2
+    assert {(item["class"], item["signature"]) for item in result["generated_methods"]} == {
+        ("Runner", "run(int)"), ("Runner", "run(String)"), ("Task", "work(int)")
+    }
+    assert [item["signature"] for item in result["generated_constructors"]] == ["Task(int)"]
+    assert any(item["class"] == "Runner" and item["kind"] == "interface" for item in result["generated_classes"])
+    batches = [json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1]) for prompt in prompts]
+    ids = [symbol["id"] for batch in batches for symbol in batch["symbols"]]
+    assert len(ids) == len(set(ids)) == 6
+    assert all(batch["source_file"] == "Types.java" for batch in batches)
+    task_batch = next(batch for batch in batches if batch["class"] == "Task")
+    task_method = next(item for item in task_batch["symbols"] if item["signature"] == "work(int)")
+    assert task_method["source"] == "Included verbatim in class_source."
+    assert task_batch["class_source"].count("return input + count") == 1
+    assert "| input | int | The supplied value. |" in result["generated_markdown"]
+    assert "**Returns**" in result["generated_markdown"]
+
+
+@pytest.mark.parametrize("bad_response", [
+    "not-json",
+    '{"symbols":[{"id":"invented","documentation":"Invented."}]}',
+    '{"symbols":"not-a-list"}',
+    '{"symbols":[],"symbols":[]}',
+])
+def test_invalid_batch_response_is_retried_and_fails_safely(tmp_path, monkeypatch, bad_response):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    calls = []
+    monkeypatch.setattr(generator, "generate_response", lambda prompt: calls.append(prompt) or bad_response)
+    result = generate(tmp_path)
+    assert len(calls) == 2
+    assert result["generation_status"] == "failed"
+    assert result["generated_markdown"] is None
+    assert len([error for error in result["errors"] if error["stage"] == "method_generation"]) == 2
+
+
+def test_batch_retries_only_missing_symbol(tmp_path, monkeypatch):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    batches = []
+
+    def model(prompt):
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        batches.append(batch)
+        items = batch["symbols"][:1] if len(batches) == 1 else batch["symbols"]
+        return json.dumps({"symbols": [
+            {"id": item["id"], "documentation": valid_method_markdown()} for item in items
+        ]})
+
+    monkeypatch.setattr(generator, "generate_response", model)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    assert [len(batch["symbols"]) for batch in batches] == [2, 1]
+    assert batches[1]["symbols"][0]["id"] == batches[0]["symbols"][1]["id"]
+    assert {item["signature"] for item in result["generated_methods"]} == {"one()", "two()"}
+
+
+@pytest.mark.parametrize("category", ["incomplete_response", "request_too_large"])
+def test_batch_splits_recoverable_provider_failures(tmp_path, monkeypatch, category):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    batches = []
+
+    def model(prompt):
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        batches.append(batch)
+        if len(batch["symbols"]) > 1:
+            raise generator.GroqClientError(category, "Batch must be reduced.")
+        return json.dumps({"symbols": [
+            {"id": item["id"], "documentation": valid_method_markdown()}
+            for item in batch["symbols"]
+        ]})
+
+    monkeypatch.setattr(generator, "generate_response", model)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    assert [len(batch["symbols"]) for batch in batches] == [2, 1, 1]
+    assert {item["signature"] for item in result["generated_methods"]} == {"one()", "two()"}
+
+
+def test_batch_rejects_duplicate_response_identifiers(tmp_path, monkeypatch):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+
+    def model(prompt):
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        entry = {"id": batch["symbols"][0]["id"], "documentation": valid_method_markdown()}
+        return json.dumps({"symbols": [entry, entry]})
+
+    monkeypatch.setattr(generator, "generate_response", model)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "failed"
+    assert result["generated_methods"] == []
+    assert all("duplicate batch identifiers" in error["message"] for error in result["errors"])
+
+
+def test_batch_size_bounds_include_retrieved_context(tmp_path, monkeypatch):
+    padding = "x" * 4300
+    methods = "\n".join(
+        f"int method{i}() {{ /* {padding} */ return {i}; }}" for i in range(3)
+    )
+    write_file(tmp_path, "A.java", f"class A {{\n{methods}\n}}")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    prompts = mock_model(monkeypatch)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    assert len(result["generated_methods"]) == 3
+    batch_prompts = [prompt for prompt in prompts if "BATCH_INPUT_JSON:\n" in prompt]
+    assert batch_prompts
+    assert all(len(prompt.encode("utf-8")) <= generator.MAX_BATCH_INPUT_BYTES for prompt in batch_prompts)
+
+
+def test_batch_retrieval_is_scoped_and_fresh_per_request(tmp_path, monkeypatch):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    queries = []
+    current_context = ["First context."]
+
+    def retrieve(repository_path, query, top_k):
+        queries.append((repository_path, query, top_k))
+        return {
+            "available": True, "documents": [current_context[0]],
+            "metadatas": [{"documentation_file": "API.md", "section_heading": "A"}]
+        }
+
+    monkeypatch.setattr(generator, "retrieve_repository_context", retrieve)
+    prompts = mock_model(monkeypatch)
+    first = generate(tmp_path)
+    current_context[0] = "Fresh context."
+    second = generate(tmp_path)
+    assert first["generation_status"] == second["generation_status"] == "complete"
+    assert len(queries) == 2
+    assert all(path == str(tmp_path.resolve()) and "one()" in query and "two()" in query
+               for path, query, _ in queries)
+    assert "First context." in prompts[0]
+    assert "Fresh context." in prompts[1]
+    assert "First context." not in prompts[1]
+
+
+def test_batch_retries_incomplete_parameter_and_return_descriptions(tmp_path, monkeypatch):
+    write_file(tmp_path, "A.java", "class A { int one(int n) { return n; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    batches = []
+
+    def model(prompt):
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        batches.append(batch)
+        symbols = []
+        for item in batch["symbols"]:
+            text = valid_method_markdown()
+            if item["signature"] == "one(int)" and len(batches) == 1:
+                text = "**Purpose and behavior**\nReturns n.\n**Parameters**\nNone.\n**Returns**\n\n**Behavior**\nReturns n."
+            elif item["signature"] == "one(int)":
+                text = text.replace("- value: input value.", "- n: input number.")
+            symbols.append({"id": item["id"], "documentation": text})
+        return json.dumps({"symbols": symbols})
+
+    monkeypatch.setattr(generator, "generate_response", model)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    assert [len(batch["symbols"]) for batch in batches] == [2, 1]
+    assert batches[1]["symbols"][0]["signature"] == "one(int)"
+    assert "| n | int | input number. |" in result["generated_markdown"]
+
+
 def test_already_documented_method_is_skipped(tmp_path, monkeypatch):
     write_file(
         tmp_path,
         "A.java",
         "class A { int value() { return 1; } int missing() { return 2; } }\n"
     )
-    write_file(tmp_path, "API.md", "## A\n### value()\nAlready documented.\n")
+    write_file(tmp_path, "API.md", "## A\nExisting class description.\n### value()\nAlready documented.\n")
     prompts = mock_model(monkeypatch)
 
     result = generate(tmp_path)
@@ -265,6 +476,65 @@ def test_already_documented_method_is_skipped(tmp_path, monkeypatch):
     assert len(result["generated_methods"]) == 1
     assert len(prompts) == 1
     assert "Method signature: missing()" in prompts[0]
+
+
+def test_bounded_missing_scope_keeps_parent_and_reports_deferred_work(tmp_path, monkeypatch):
+    write_file(
+        tmp_path, "A.java",
+        "class A { A() {} int one() { return 1; } }\n"
+        "class B { B() {} int two() { return 2; } }\n"
+    )
+    write_file(tmp_path, "API.md", "# API\n\n## Overview\n\nHandwritten overview.\n")
+    prompts = mock_model(monkeypatch)
+    result = generator.generate_full_documentation(
+        str(tmp_path), target_documentation_file="API.md",
+        include_repository_overview=True, max_methods=1
+    )
+    assert result["generation_status"] == "partial", result["errors"]
+    assert len(prompts) == 1
+    assert [item["class"] for item in result["generated_classes"]] == ["A"]
+    assert [item["signature"] for item in result["generated_methods"]] == ["one()"]
+    assert result["generated_constructors"] == []
+    assert result["generation_plan"]["selected"] == {"classes": 1, "methods": 1, "constructors": 0, "source_files": 1}
+    assert result["generation_plan"]["deferred"] == {"classes": 1, "methods": 1, "constructors": 2, "source_files": 0}
+    assert result["generation_plan"]["overview"] == "reused"
+    assert result["generation_plan"]["estimated_primary_requests"] == {"minimum": 1, "maximum": 2}
+    assert result["generation_plan"]["estimated_input_tokens_conservative"] > 0
+    assert '"class":"B"' not in prompts[0]
+
+
+def test_empty_overview_is_filled_in_merged_preview_and_approval(tmp_path, monkeypatch, client):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } }")
+    target = write_file(tmp_path, "API.md", "# API\n\n## Overview\n\n<!-- note -->\n\n## A\nExisting class.\n")
+    original = target.read_text(encoding="utf-8")
+    mock_model(monkeypatch)
+    response = client.post("/documentation/generate/full", json={
+        "repository_path": str(tmp_path), "target_documentation_file": "API.md",
+        "include_repository_overview": True
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["generation_plan"]["overview"] == "generate"
+    assert "The repository provides the analyzed Java services." in result["generated_markdown"]
+    assert "<!-- note -->" in result["generated_markdown"]
+    assert target.read_text(encoding="utf-8") == original
+    approved = client.post(
+        f"/documentation/generation/{result['generation_id']}/approve", json={"decision": "approve"}
+    )
+    assert approved.status_code == 200
+    assert target.read_text(encoding="utf-8") == result["generated_markdown"]
+
+
+def test_batch_splits_to_respect_configured_completion_budget(tmp_path, monkeypatch):
+    write_file(tmp_path, "A.java", "class A { int one() { return 1; } int two() { return 2; } }")
+    write_file(tmp_path, "API.md", "## A\nExisting description.\n")
+    monkeypatch.setenv("GROQ_MAX_COMPLETION_TOKENS", "512")
+    prompts = mock_model(monkeypatch)
+    result = generate(tmp_path)
+    assert result["generation_status"] == "complete", result["errors"]
+    batches = [json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1]) for prompt in prompts]
+    assert [len(batch["symbols"]) for batch in batches] == [1, 1]
+    assert result["generation_plan"]["estimated_completion_tokens_maximum"] == 1024
 
 
 def test_empty_documentation_file_is_used_as_preview_target(
@@ -336,11 +606,13 @@ def test_method_prompt_includes_parameter_and_return_evidence(
 
     result = generate(tmp_path)
 
-    prompt = next(item for item in prompts if "Method signature:" in item)
-    assert "greet(String)" in prompt
-    assert "- name: String" in prompt
-    assert "Return type: String" in prompt
-    assert "return \"Hello \" + name" in prompt
+    prompt = next(item for item in prompts if "BATCH_INPUT_JSON:\n" in item)
+    batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+    method = next(item for item in batch["symbols"] if item["kind"] == "method")
+    assert method["signature"] == "greet(String)"
+    assert any(item["name"] == "name" and item["type"] == "String" for item in method["parameters"])
+    assert method["return_type"] == "String"
+    assert 'return "Hello " + name' in method["source"] + batch["class_source"]
     assert result["generated_methods"][0]["signature"] == "greet(String)"
 
 
@@ -360,7 +632,7 @@ def test_exception_handling_is_described_only_from_source(tmp_path, monkeypatch)
 
     generate(tmp_path)
 
-    prompt = next(item for item in prompts if "Method signature:" in item)
+    prompt = next(item for item in prompts if "BATCH_INPUT_JSON:\n" in item)
     assert "NumberFormatException" in prompt
     assert "Mention exceptions only when" in prompt
 
@@ -425,7 +697,7 @@ def test_empty_ollama_response_is_a_generation_failure(tmp_path, monkeypatch):
 
 def test_invalid_method_markdown_is_rejected(tmp_path, monkeypatch):
     write_file(tmp_path, "A.java", "class A { void run() {} }\n")
-    write_file(tmp_path, "API.md", "## A\n")
+    write_file(tmp_path, "API.md", "## A\nExisting class description.\n")
     mock_model(monkeypatch, response="The method does something useful.")
 
     result = generate(tmp_path)
@@ -494,11 +766,13 @@ def test_partial_generation_failure_preserves_successful_method(
     write_file(tmp_path, "API.md", "## A\n")
 
     def partially_fail(prompt):
-        if "Method signature: second()" in prompt:
-            raise RuntimeError("model rejected second method")
-        return valid_method_markdown()
+        batch = json.loads(prompt.split("BATCH_INPUT_JSON:\n", 1)[1])
+        return json.dumps({"symbols": [
+            {"id": item["id"], "documentation": valid_method_markdown()}
+            for item in batch["symbols"] if item["signature"] == "first()"
+        ]})
 
-    mock_model(monkeypatch, response=partially_fail)
+    monkeypatch.setattr(generator, "generate_response", partially_fail)
 
     result = generate(tmp_path)
 
@@ -507,7 +781,7 @@ def test_partial_generation_failure_preserves_successful_method(
         "first"
     ]
     assert any(
-        "RuntimeError" in item["message"]
+        "incomplete batch" in item["message"]
         for item in result["errors"]
     )
 
@@ -640,9 +914,11 @@ def test_large_repository_uses_bounded_mocked_model_requests(
     )
 
     assert result["generation_status"] == "partial"
-    assert len(result["generated_classes"]) == 100
+    assert len(result["generated_classes"]) == 1
     assert len(result["generated_methods"]) == 1
-    assert len(prompts) == 101
+    assert len(prompts) == 1
+    assert result["generation_plan"]["deferred"]["classes"] == 99
+    assert result["generation_plan"]["deferred"]["methods"] == 99
     assert all(len(prompt) < 15000 for prompt in prompts)
 
 

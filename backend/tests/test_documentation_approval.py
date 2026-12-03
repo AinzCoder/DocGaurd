@@ -11,6 +11,7 @@ from app import main as app_module
 from approval import generation_workflow
 from approval.generation_markdown import merge_generated_documentation
 from approval.generation_store import create_pending_record, get_record
+from approval.repository_snapshot import repository_snapshot
 
 
 @pytest.fixture
@@ -104,6 +105,8 @@ def create_record(
         },
         "target_hash_before": target_hash
     }
+    record["repository_snapshot"] = repository_snapshot(root)
+    record["generated_markdown"] = merge_generated_documentation(target_content or "", record)
     create_pending_record(store_path, record)
     return record, target
 
@@ -423,6 +426,8 @@ def test_overloaded_methods_are_inserted_with_distinct_signatures(
         "source_hashes": hashes,
         "target_hash_before": hashlib.sha256(target.read_bytes()).hexdigest()
     }
+    record["repository_snapshot"] = repository_snapshot(tmp_path)
+    record["generated_markdown"] = merge_generated_documentation(target.read_text(encoding="utf-8"), record)
     create_pending_record(store_path, record)
 
     response = approve(client, "overloads")
@@ -475,6 +480,8 @@ def test_multiple_classes_are_merged_into_separate_sections(
         "source_hashes": {"src/Pair.java": source_hash},
         "target_hash_before": hashlib.sha256(target.read_bytes()).hexdigest()
     }
+    record["repository_snapshot"] = repository_snapshot(tmp_path)
+    record["generated_markdown"] = merge_generated_documentation(target.read_text(encoding="utf-8"), record)
     create_pending_record(store_path, record)
 
     response = approve(client, "two-classes")
@@ -560,13 +567,14 @@ def test_approved_unicode_is_preserved_and_hashes_recorded(
     stored["generated_methods"][0]["documentation"] = (
         "Value is ₹100 — ready → complete."
     )
+    proposed = merge_generated_documentation(target.read_text(encoding="utf-8"), stored)
     from approval.generation_store import update_record
     update_record(
         store_path,
         "unicode",
         "pending",
         "2026-11-07T12:01:00+05:30",
-        additions={"generated_methods": stored["generated_methods"]},
+        additions={"generated_methods": stored["generated_methods"], "generated_markdown": proposed},
         expected_status="pending"
     )
 

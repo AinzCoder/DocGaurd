@@ -4,14 +4,14 @@ from pathlib import Path
 
 from approval.generation_markdown import (
     AmbiguousDocumentationMapping,
-    atomic_write_markdown,
-    merge_generated_documentation
+    atomic_write_markdown
 )
 from approval.generation_store import (
     get_record,
     reserve_for_approval,
     update_record
 )
+from approval.repository_snapshot import repository_snapshot
 
 
 class GenerationNotFoundError(LookupError):
@@ -206,6 +206,19 @@ def approve_generation(
                 "One or more Java source files changed after preview generation."
             )
 
+        expected_snapshot = record.get("repository_snapshot")
+        if not isinstance(expected_snapshot, dict) or repository_snapshot(repository_root) != expected_snapshot:
+            return _finalize(
+                store_path,
+                generation_id,
+                "processing",
+                "stale",
+                record,
+                expected_target_hash,
+                current_target_hash,
+                "Repository sources or documentation changed after preview generation."
+            )
+
         generated_keys = {
             (item.get("source_file"), item.get("class"))
             for item in (
@@ -230,15 +243,8 @@ def approve_generation(
                 "Ambiguous documentation mapping prevents automatic insertion."
             )
 
-        existing_content = (
-            target_path.read_text(encoding="utf-8")
-            if target_path.exists()
-            else ""
-        )
-        merged_content = merge_generated_documentation(
-            existing_content,
-            record
-        )
+        existing_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        merged_content = record["generated_markdown"]
         if merged_content != existing_content:
             atomic_write_markdown(target_path, merged_content)
         target_hash_after = _hash_file_or_missing(target_path)

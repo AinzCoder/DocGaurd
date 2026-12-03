@@ -1,4 +1,5 @@
 import pytest
+from conftest import batch_response
 from fastapi.testclient import TestClient
 
 from analyzer.repository_analyzer import analyze_full_repository
@@ -246,7 +247,7 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
             "**Behavior**\nReturns the value."
         )
 
-    monkeypatch.setattr(generator, "generate_response", model)
+    monkeypatch.setattr(generator, "generate_response", lambda prompt: batch_response(prompt, model))
     with TestClient(app_module.app) as client:
         before = client.post("/analyze/full", json={"repository_path": str(root)}).json()
         assert before["summary"]["java_file_count"] == 2
@@ -270,7 +271,7 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
             "findOrder(String)"
         ]
         assert "##### Method: `findOrder(String)`" in preview["generated_markdown"]
-        assert "#### class demo.OrderService — `src/OrderService.java`" in preview["generated_markdown"]
+        assert "#### OrderService" in preview["generated_markdown"]
         assert (root / "docs" / "API.md").read_bytes() == target_before
         generation_id = preview["generation_id"]
         assert client.get(f"/documentation/generation/{generation_id}").json()["status"] == "pending"
@@ -280,7 +281,7 @@ def test_generation_approval_and_reanalysis_keep_unrelated_coverage(
         )
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "approved"
-        assert "### Method: `findOrder(String)`" in (root / "docs" / "API.md").read_text(encoding="utf-8")
+        assert "##### Method: `findOrder(String)`" in (root / "docs" / "API.md").read_text(encoding="utf-8")
         after = client.post("/analyze/full", json={"repository_path": str(root)}).json()
         after_coverage = after["documentation_analysis"]
         assert after_coverage["summary"]["documented_method_count"] == 2

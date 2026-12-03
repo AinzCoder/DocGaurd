@@ -200,6 +200,7 @@ export interface FullDocumentationRequest {
   target_documentation_file?: string | null;
   include_repository_overview?: boolean;
   max_methods?: number | null;
+  generation_mode?: "full" | "missing";
 }
 
 export type GenerationStatus = "complete" | "partial" | "failed";
@@ -273,10 +274,29 @@ export interface DocumentationIndexingSummary {
   error_count: number;
 }
 
+export interface GenerationPlan {
+  selected: GenerationPlanCounts;
+  deferred: GenerationPlanCounts;
+  overview: "not_requested" | "reused" | "generate";
+  estimated_symbol_batches: { minimum: number; maximum: number };
+  estimated_primary_requests: { minimum: number; maximum: number };
+  estimated_input_tokens_conservative: number;
+  estimated_completion_tokens_maximum: number;
+  estimate_notes: string;
+}
+
+export interface GenerationPlanCounts {
+  classes: number;
+  methods: number;
+  constructors: number;
+  source_files: number;
+}
+
 export interface FullDocumentationResponse {
   repository: string;
   documentation_target: string;
   generated_markdown: string | null;
+  preview_format?: "merged_v1" | "legacy_fragment";
   generated_classes: GeneratedClass[];
   generated_methods: GeneratedMethod[];
   generated_constructors?: GeneratedConstructor[];
@@ -294,11 +314,13 @@ export interface FullDocumentationResponse {
   }>;
   repository_overview: string | null;
   errors: AnalysisError[];
+  provider_error?: { category: string; message: string } | null;
   generation_status: GenerationStatus;
   source_hashes: Record<string, string>;
   target_hash_at_generation: string;
   ambiguous_documentation_mappings: DocumentationFinding[];
   retrieval?: RetrievalSummary;
+  generation_plan?: GenerationPlan;
   context_limits?: Record<string, number>;
   generation_id: string | null;
   approval_status: ApprovalStatus;
@@ -339,9 +361,12 @@ export interface GenerationRecord {
   repository_identity: string;
   documentation_target: string;
   generated_markdown: string;
+  preview_format?: "merged_v1" | "legacy_fragment";
   generated_classes: GeneratedClass[];
   generated_methods: GeneratedMethod[];
   generated_constructors?: GeneratedConstructor[];
+  generation_mode?: "full" | "missing";
+  generation_plan?: GenerationPlan;
   repository_overview: string | null;
   ambiguous_documentation_mappings: DocumentationFinding[];
   generation_status: GenerationStatus;

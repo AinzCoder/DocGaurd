@@ -9,6 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import GeneratedDocumentationPreview from "../components/documentation/GeneratedDocumentationPreview";
 import GenerationReviewPanel from "../components/documentation/GenerationReviewPanel";
@@ -17,6 +18,7 @@ import {
   generateFullDocumentation,
   getApiErrorMessage,
   getGeneration,
+  getGroqCapacity,
 } from "@/lib/api";
 import { getWindowsRepositoryIdentity } from "@/lib/repositoryIdentity";
 import { isValidRepositorySelection } from "@/lib/repositorySelection";
@@ -24,6 +26,9 @@ import type {
   AnalysisError,
   DocumentationIndexingSummary,
   FullDocumentationRequest,
+  FullDocumentationResponse,
+  GenerationPlan,
+  GenerationPlanCounts,
   GenerationRecord,
   GenerationStatus,
   RetrievalSummary,
@@ -35,6 +40,7 @@ interface GenerationSnapshot {
   repository: string;
   documentationTarget: string | null;
   generatedMarkdown: string | null;
+  previewFormat: string | null;
   generationStatus: GenerationStatus | null;
   generationId: string | null;
   approvalStatus: string | null;
@@ -42,9 +48,12 @@ interface GenerationSnapshot {
   targetHash: string | null;
   generatedClassCount: number | null;
   generatedMethodCount: number | null;
+  generatedConstructorCount: number | null;
+  generationPlan: GenerationPlan | null;
   skippedMethodCount: number | null;
   maxMethodsRequested: number | null;
   errors: AnalysisError[];
+  providerErrorMessage: string | null;
   retrieval: RetrievalSummary | null;
   contextLimits: Record<string, number>;
   createdAt: string | null;
@@ -60,6 +69,46 @@ function stringValue(value: unknown): string | null {
 
 function numberValue(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonnegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parsePlanCounts(value: unknown): GenerationPlanCounts | null {
+  if (!isRecord(value)) return null;
+  const { classes, methods, constructors, source_files } = value;
+  if (!nonnegativeInteger(classes) || !nonnegativeInteger(methods) ||
+      !nonnegativeInteger(constructors) || !nonnegativeInteger(source_files)) return null;
+  return { classes, methods, constructors, source_files };
+}
+
+function parsePlanRange(value: unknown): { minimum: number; maximum: number } | null {
+  if (!isRecord(value) || !nonnegativeInteger(value.minimum) ||
+      !nonnegativeInteger(value.maximum) || value.minimum > value.maximum) return null;
+  return { minimum: value.minimum, maximum: value.maximum };
+}
+
+function parseGenerationPlan(value: unknown): GenerationPlan | null {
+  if (!isRecord(value)) return null;
+  const selected = parsePlanCounts(value.selected);
+  const deferred = parsePlanCounts(value.deferred);
+  const batches = parsePlanRange(value.estimated_symbol_batches);
+  const requests = parsePlanRange(value.estimated_primary_requests);
+  const overview = value.overview;
+  if (!selected || !deferred || !batches || !requests ||
+      (overview !== "not_requested" && overview !== "reused" && overview !== "generate") ||
+      !nonnegativeInteger(value.estimated_input_tokens_conservative) ||
+      !nonnegativeInteger(value.estimated_completion_tokens_maximum) ||
+      typeof value.estimate_notes !== "string") return null;
+  return {
+    selected, deferred, overview,
+    estimated_symbol_batches: batches,
+    estimated_primary_requests: requests,
+    estimated_input_tokens_conservative: value.estimated_input_tokens_conservative,
+    estimated_completion_tokens_maximum: value.estimated_completion_tokens_maximum,
+    estimate_notes: value.estimate_notes,
+  };
 }
 
 function parseErrors(value: unknown): AnalysisError[] {
@@ -214,6 +263,7 @@ function parseGenerationSnapshot(
     documentationTarget: stringValue(value.documentation_target),
     generatedMarkdown:
       typeof rawMarkdown === "string" ? rawMarkdown : null,
+    previewFormat: stringValue(value.preview_format),
     generationStatus,
     generationId: stringValue(value.generation_id),
     approvalStatus: stringValue(
@@ -228,9 +278,14 @@ function parseGenerationSnapshot(
       ),
     generatedClassCount: countIfArray(value.generated_classes),
     generatedMethodCount: countIfArray(value.generated_methods),
+    generatedConstructorCount: countIfArray(value.generated_constructors),
+    generationPlan: parseGenerationPlan(value.generation_plan),
     skippedMethodCount: countIfArray(value.skipped_documented_methods),
     maxMethodsRequested,
     errors: parseErrors(value.errors),
+    providerErrorMessage: isRecord(value.provider_error)
+      ? stringValue(value.provider_error.message)
+      : null,
     retrieval: parseRetrieval(value.retrieval),
     contextLimits: parseNumberRecord(value.context_limits),
     createdAt: stringValue(value.created_at),
@@ -314,13 +369,17 @@ function AiDocumentationContent({
 }: {
   repositoryPath: string;
 }) {
+  const router = useRouter();
   const selectedPath = repositoryPath.trim();
   const [targetPath, setTargetPath] = useState("");
+  const [generationMode, setGenerationMode] = useState<"full" | "missing">("missing");
   const [includeOverview, setIncludeOverview] = useState(true);
   const [maxMethods, setMaxMethods] = useState("");
   const [generationError, setGenerationError] = useState("");
   const [formError, setFormError] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isProviderRequestPending, setIsProviderRequestPending] = useState(false);
+  const [capacityState, setCapacityState] = useState<"waiting" | "ready" | "unavailable" | null>(null);
   const [snapshot, setSnapshot] = useState<GenerationSnapshot | null>(null);
   const [verifiedRecord, setVerifiedRecord] =
     useState<GenerationRecord | null>(null);
@@ -328,11 +387,40 @@ function AiDocumentationContent({
   const [generationIdInput, setGenerationIdInput] = useState("");
   const [lookupError, setLookupError] = useState("");
   const [lookupNotice, setLookupNotice] = useState("");
+  const [rejectionNotice, setRejectionNotice] = useState("");
   const [isLookingUp, setIsLookingUp] = useState(false);
   const generationRequest = useRef(0);
   const lookupRequest = useRef(0);
   const generationController = useRef<AbortController | null>(null);
   const lookupController = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!isProviderRequestPending) return;
+    const controller = new AbortController();
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function checkCapacity() {
+      try {
+        const status = await getGroqCapacity(controller.signal);
+        if (active) {
+          const nextState = status.waiting ? "waiting" : "ready";
+          setCapacityState((current) => current === nextState ? current : nextState);
+        }
+      } catch {
+        if (active && !controller.signal.aborted) {
+          setCapacityState((current) => current === "unavailable" ? current : "unavailable");
+        }
+      } finally {
+        if (active) timer = setTimeout(checkCapacity, 2000);
+      }
+    }
+    void checkCapacity();
+    return () => {
+      active = false;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [isProviderRequestPending]);
 
   useEffect(() => {
     const requestId = ++lookupRequest.current;
@@ -348,6 +436,11 @@ function AiDocumentationContent({
       }
       let generationId: string | null = null;
       try {
+        const savedTarget = sessionStorage.getItem(`docguard:configure-target:${identity}`);
+        if (savedTarget) {
+          setTargetPath(savedTarget);
+          sessionStorage.removeItem(`docguard:configure-target:${identity}`);
+        }
         generationId = sessionStorage.getItem(
           `docguard:last-generation:${identity}`
         );
@@ -404,13 +497,14 @@ function AiDocumentationContent({
 
   async function rememberVerifiedRecord(
     record: GenerationRecord,
-    path: string
+    path: string,
+    signal: AbortSignal
   ): Promise<boolean> {
     if (!hasGenerationRecordShape(record)) {
       return false;
     }
     const identity = await getWindowsRepositoryIdentity(path);
-    if (!identity || identity !== record.repository_identity) {
+    if (signal.aborted || !identity || identity !== record.repository_identity) {
       return false;
     }
     setVerifiedRecord(record);
@@ -429,6 +523,7 @@ function AiDocumentationContent({
         ? {
             ...current,
             generatedMarkdown: record.generated_markdown,
+            previewFormat: record.preview_format ?? null,
             approvalStatus: record.status,
             documentationTarget: record.documentation_target,
             targetHash: record.target_hash_before,
@@ -445,11 +540,13 @@ function AiDocumentationContent({
     if (isGenerating || isLookingUp || generationController.current) {
       return;
     }
+    setRejectionNotice("");
     setFormError("");
     setGenerationError("");
     setGenerationNotice("");
     setLookupError("");
     setLookupNotice("");
+    setCapacityState(null);
     setSnapshot(null);
     setVerifiedRecord(null);
 
@@ -469,8 +566,7 @@ function AiDocumentationContent({
       return;
     }
 
-    const parsedMaxMethods =
-      maxMethods.trim() === "" ? undefined : Number(maxMethods);
+    const parsedMaxMethods = maxMethods.trim() === "" ? undefined : Number(maxMethods);
     if (
       parsedMaxMethods !== undefined &&
       (!Number.isInteger(parsedMaxMethods) || parsedMaxMethods <= 0)
@@ -483,6 +579,7 @@ function AiDocumentationContent({
       repository_path: selectedPath,
       target_documentation_file: targetPath.trim(),
       include_repository_overview: includeOverview,
+      generation_mode: generationMode,
       ...(parsedMaxMethods === undefined
         ? {}
         : { max_methods: parsedMaxMethods }),
@@ -492,11 +589,16 @@ function AiDocumentationContent({
     const controller = new AbortController();
     generationController.current = controller;
     setIsGenerating(true);
+    setIsProviderRequestPending(true);
     try {
-      const response = await generateFullDocumentation(
-        request,
-        controller.signal
-      );
+      let response: FullDocumentationResponse;
+      try {
+        response = await generateFullDocumentation(request, controller.signal);
+      } finally {
+        if (requestId === generationRequest.current) {
+          setIsProviderRequestPending(false);
+        }
+      }
       if (requestId !== generationRequest.current) {
         return;
       }
@@ -522,11 +624,11 @@ function AiDocumentationContent({
       setVerifiedRecord(null);
       const providerError = !parsed.generationId
         ? parsed.errors.find((error) =>
-            ["class_generation", "method_generation", "overview_generation"].includes(error.stage ?? "")
+            ["class_generation", "method_generation", "constructor_generation", "overview_generation"].includes(error.stage ?? "")
           )
         : undefined;
-      if (providerError?.message) {
-        setGenerationNotice(providerError.message);
+      if (!parsed.generationId && (parsed.providerErrorMessage || providerError?.message)) {
+        setGenerationNotice(parsed.providerErrorMessage || providerError?.message || "");
       } else if (
         parsed.generationStatus === "failed" ||
         !parsed.generatedMarkdown?.trim()
@@ -544,6 +646,9 @@ function AiDocumentationContent({
       if (parsed.generationId) {
         try {
           const identity = await getWindowsRepositoryIdentity(selectedPath);
+          if (requestId !== generationRequest.current) {
+            return;
+          }
           if (identity) {
             try {
               sessionStorage.setItem(
@@ -556,11 +661,14 @@ function AiDocumentationContent({
               );
             }
           }
-          const record = await getGeneration(parsed.generationId);
+          const record = await getGeneration(parsed.generationId, controller.signal);
           if (requestId !== generationRequest.current) {
             return;
           }
-          const verified = await rememberVerifiedRecord(record, selectedPath);
+          const verified = await rememberVerifiedRecord(record, selectedPath, controller.signal);
+          if (requestId !== generationRequest.current) {
+            return;
+          }
           if (!verified) {
             setLookupNotice(
               "The generation response was displayed, but the persisted record’s repository identity could not be verified. Approval and rejection are unavailable."
@@ -793,6 +901,11 @@ function AiDocumentationContent({
       >
         <div className="mb-5">
           <div id="generation-configuration" />
+          {rejectionNotice && (
+            <p role="status" className="mb-4 rounded-xl border border-cyan-200 bg-cyan-50 p-4 text-sm text-cyan-950">
+              {rejectionNotice}
+            </p>
+          )}
           <h2 className="text-lg font-semibold text-slate-950">
             Generation configuration
           </h2>
@@ -827,12 +940,30 @@ function AiDocumentationContent({
             </p>
           </div>
 
+          <label className="mt-5 block text-sm font-medium text-slate-800" htmlFor="generation-mode">
+            Generation mode
+            <select
+              id="generation-mode"
+              value={generationMode}
+              onChange={(event) => setGenerationMode(event.target.value === "full" ? "full" : "missing")}
+              disabled={isGenerating}
+              className="mt-2 block min-h-11 w-full rounded-xl border border-slate-300 bg-white px-4 text-sm text-slate-900"
+            >
+              <option value="missing">Missing Documentation</option>
+              <option value="full">Full Documentation</option>
+            </select>
+            <span className="mt-2 block text-xs font-normal leading-5 text-slate-500">
+              Unlimited Full generates all supported symbols; Missing generates only gaps. Existing content is preserved in both modes.
+              When a class belongs to another document, select that target explicitly.
+            </span>
+          </label>
+
           <div>
             <label
               htmlFor="max-methods"
               className="mb-2 block text-sm font-medium text-slate-800"
             >
-              Maximum missing methods
+              Maximum methods
               <span className="font-normal text-slate-500"> (optional)</span>
             </label>
             <input
@@ -845,11 +976,13 @@ function AiDocumentationContent({
               onChange={(event) => setMaxMethods(event.target.value)}
               placeholder="No limit"
               disabled={isGenerating}
+              aria-describedby="max-methods-help"
               className="min-h-11 w-full rounded-xl border border-slate-300 bg-white px-4 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-cyan-600 focus:ring-4 focus:ring-cyan-600/10 disabled:cursor-not-allowed disabled:bg-slate-100"
             />
-            <p className="mt-2 text-xs leading-5 text-slate-500">
-              When provided, this positive integer caps missing method
-              documentation; it does not cap class descriptions.
+            <p id="max-methods-help" className="mt-2 text-xs leading-5 text-slate-500">
+              Leave blank for unlimited generation. A limit selects methods and
+              required parent descriptions; other classes and constructors may
+              be deferred. Bounded results may have partial coverage.
             </p>
           </div>
         </div>
@@ -914,9 +1047,13 @@ function AiDocumentationContent({
         </div>
         {isGenerating && (
           <p role="status" className="mt-4 text-sm leading-6 text-cyan-800">
-            The backend is analyzing repository code and requesting Groq
-            generation. This may take several minutes; no percentage estimate
-            is available.
+            {!isProviderRequestPending
+              ? "Generation returned. Checking the saved preview before enabling review."
+              : capacityState === "waiting"
+              ? "Groq capacity is temporarily limited. Provider requests wait for capacity before retrying."
+              : capacityState === "unavailable"
+                ? "The backend is requesting Groq generation; capacity status is unavailable."
+                : "The backend is analyzing repository code and requesting Groq generation. This may take several minutes; no percentage estimate is available."}
           </p>
         )}
       </form>
@@ -1037,6 +1174,7 @@ function AiDocumentationContent({
                       ? {
                           ...current,
                           generatedMarkdown: record.generated_markdown,
+                          previewFormat: record.preview_format ?? null,
                           approvalStatus: record.status,
                           documentationTarget: record.documentation_target,
                           targetHash: record.target_hash_before,
@@ -1045,6 +1183,32 @@ function AiDocumentationContent({
                         }
                       : current
                   );
+                }}
+                onApproved={(record) => {
+                  try {
+                    sessionStorage.setItem(`docguard:completion-repository:${record.generation_id}`, selectedPath);
+                    sessionStorage.setItem(`docguard:configure-target:${record.repository_identity}`, record.documentation_target);
+                    sessionStorage.removeItem(`docguard:last-generation:${record.repository_identity}`);
+                  } catch {
+                    setLookupNotice("Repository context could not be saved for a page refresh.");
+                  }
+                  router.replace(`/ai-documentation/complete/${encodeURIComponent(record.generation_id)}`);
+                }}
+                onRejected={(record) => {
+                  try {
+                    sessionStorage.removeItem(`docguard:last-generation:${record.repository_identity}`);
+                  } catch {
+                    setLookupError("Could not clear the saved preview from browser storage.");
+                  }
+                  setTargetPath(record.documentation_target);
+                  setVerifiedRecord(null);
+                  setSnapshot(null);
+                  setGenerationIdInput("");
+                  setGenerationNotice("");
+                  setLookupNotice("");
+                  setRejectionNotice("Preview rejected. No documentation file was modified.");
+                  router.replace("/ai-documentation#generation-configuration");
+                  document.getElementById("generation-configuration")?.scrollIntoView?.();
                 }}
               />
             )}
@@ -1078,6 +1242,7 @@ function AiDocumentationContent({
               key={`${snapshot.generationId ?? snapshot.documentationTarget ?? "preview"}-${snapshot.source}`}
               markdown={usableMarkdown}
               partial={hasPartialResults}
+              isFinal={snapshot.previewFormat === "merged_v1"}
             />
           ) : (
             <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-sm leading-6 text-slate-600">
@@ -1125,6 +1290,7 @@ function GenerationMetadata({
     ["Created at", snapshot.createdAt],
     ["Generated classes", snapshot.generatedClassCount],
     ["Generated methods", snapshot.generatedMethodCount],
+    ["Generated constructors", snapshot.generatedConstructorCount],
     ["Skipped documented methods", snapshot.skippedMethodCount],
     [
       "Maximum methods option",
@@ -1179,6 +1345,14 @@ function GenerationMetadata({
         ))}
       </dl>
 
+      {snapshot.generationPlan ? (
+        <GenerationPlanDetails plan={snapshot.generationPlan} />
+      ) : (
+        <p className="mt-4 text-sm text-slate-600">
+          Generation plan unavailable for this response or legacy record.
+        </p>
+      )}
+
       <details className="mt-4 rounded-lg border border-slate-200">
         <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-slate-800 outline-none focus-visible:ring-2 focus-visible:ring-cyan-600">
           Source hashes ({hashEntries.length})
@@ -1217,6 +1391,43 @@ function GenerationMetadata({
           generation was created.
         </p>
       )}
+    </section>
+  );
+}
+
+function GenerationPlanDetails({ plan }: { plan: GenerationPlan }) {
+  const range = ({ minimum, maximum }: { minimum: number; maximum: number }) =>
+    minimum === maximum ? String(minimum) : `${minimum}–${maximum}`;
+  const details = [
+    ["Selected classes", plan.selected.classes],
+    ["Selected methods", plan.selected.methods],
+    ["Selected constructors", plan.selected.constructors],
+    ["Selected source files", plan.selected.source_files],
+    ["Deferred classes", plan.deferred.classes],
+    ["Deferred methods", plan.deferred.methods],
+    ["Deferred constructors", plan.deferred.constructors],
+    ["Deferred source files", plan.deferred.source_files],
+    ["Overview", plan.overview.replaceAll("_", " ")],
+    ["Estimated symbol batches", range(plan.estimated_symbol_batches)],
+    ["Estimated primary requests", range(plan.estimated_primary_requests)],
+    ["Conservative estimated input tokens", plan.estimated_input_tokens_conservative],
+    ["Estimated maximum completion tokens", plan.estimated_completion_tokens_maximum],
+  ] as const;
+  return (
+    <section aria-labelledby="generation-plan-heading" className="mt-5 border-t border-slate-200 pt-5">
+      <h3 id="generation-plan-heading" className="text-base font-semibold text-slate-950">Generation plan</h3>
+      <p className="mt-1 text-sm text-slate-600">
+        Planning estimates, not actual provider usage. Primary request estimates exclude retries.
+      </p>
+      <dl className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {details.map(([label, value]) => (
+          <div key={label} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+            <dt className="text-xs font-medium text-slate-500">{label}</dt>
+            <dd className="mt-1 text-sm text-slate-900">{typeof value === "number" ? value.toLocaleString() : value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-3 text-xs leading-5 text-slate-600">{plan.estimate_notes}</p>
     </section>
   );
 }

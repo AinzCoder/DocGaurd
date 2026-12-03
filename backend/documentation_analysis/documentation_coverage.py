@@ -17,23 +17,37 @@ def _plain_heading(title: str) -> str:
     return title.strip()
 
 
-def _parse_headings(content: str, documentation_file: str) -> list[dict]:
-    content = re.sub(
-        r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$",
-        "",
-        content
-    )
+def _parse_headings(
+    content: str, documentation_file: str, *, require_closed: bool = False
+) -> list[dict]:
     headings = []
-    for line_number, line in enumerate(content.splitlines(), start=1):
-        match = re.match(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
-        if match is None:
-            continue
-        headings.append({
-            "level": len(match.group(1)),
-            "title": _plain_heading(match.group(2)),
-            "line": line_number,
-            "documentation_file": documentation_file
-        })
+    fence_character = None
+    fence_length = 0
+    offset = 0
+    for line_number, line in enumerate(content.splitlines(keepends=True), 1):
+        fence = re.match(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)", line)
+        if fence:
+            marker = fence.group(1)
+            if fence_character is None:
+                fence_character = marker[0]
+                fence_length = len(marker)
+            elif marker[0] == fence_character and len(marker) >= fence_length and not fence.group(2).strip():
+                fence_character = None
+                fence_length = 0
+        elif fence_character is None:
+            match = re.match(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*(?:\r?\n)?$", line)
+            if match:
+                headings.append({
+                    "level": len(match.group(1)),
+                    "title": _plain_heading(match.group(2)),
+                    "line": line_number,
+                    "documentation_file": documentation_file,
+                    "start": offset,
+                    "end": offset + len(line)
+                })
+        offset += len(line)
+    if require_closed and fence_character is not None:
+        raise ValueError("Markdown has an unclosed fenced code block; close it before generating a preview.")
     return headings
 
 
@@ -188,6 +202,42 @@ def _class_sections(
     return matches
 
 
+def _description_has_content(text: str) -> bool:
+    text = re.sub(r"<!--.*?-->|<a\s+[^>]*></a>", "", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*\*\*Source(?: file)?:?\*\*.*$", "", text)
+    text = re.sub(r"(?m)^\s*-\s*`[^`]+`\s*(?:lines?\s+[\d–-]+)?\s*$", "", text)
+    return bool(text.strip())
+
+
+def _has_class_description(section: dict) -> bool:
+    lines = section["document"]["content"].splitlines()
+    start = section["heading"]["line"]
+    headings = section["document"]["headings"]
+    next_line = (
+        headings[section["heading_index"] + 1]["line"] - 1
+        if section["heading_index"] + 1 < len(headings)
+        else len(lines)
+    )
+    text = "\n".join(lines[start:next_line])
+    if _description_has_content(text):
+        return True
+    for index in range(section["heading_index"] + 1, section["end_index"]):
+        child = headings[index]
+        if (
+            child["level"] == section["heading"]["level"] + 1
+            and child["title"].casefold() in {"description", "overview"}
+        ):
+            end = (
+                headings[index + 1]["line"] - 1
+                if index + 1 < len(headings)
+                else len(lines)
+            )
+            text = "\n".join(lines[child["line"]:end])
+            if _description_has_content(text):
+                return True
+    return False
+
+
 def _signature_parameter_types(
     title: str, method_name: str, class_name: str | None = None,
     package_name: str | None = None
@@ -285,6 +335,13 @@ def _is_method_heading_scope(ancestors: list[dict]) -> bool:
         ancestor["title"].casefold() in {
             "methods", "method documentation", "operations"
         }
+        for ancestor in ancestors
+    )
+
+
+def _is_constructor_heading_scope(ancestors: list[dict]) -> bool:
+    return all(
+        ancestor["title"].casefold() in {"constructors", "constructor documentation"}
         for ancestor in ancestors
     )
 
@@ -400,7 +457,7 @@ def _constructor_mapping(
                 break
             while ancestors and ancestors[-1]["level"] >= heading["level"]:
                 ancestors.pop()
-            if not _is_method_heading_scope(ancestors):
+            if not _is_constructor_heading_scope(ancestors):
                 ancestors.append(heading)
                 continue
             title = heading["title"]
@@ -559,7 +616,7 @@ def analyze_documentation_coverage(
         class_is_ambiguous = any(section["ambiguous"] for section in sections)
         class_status = (
             "ambiguous" if class_is_ambiguous
-            else "documented" if len(sections) == 1
+            else "documented" if len(sections) == 1 and _has_class_description(sections[0])
             else "ambiguous" if len(sections) > 1
             else "unsupported"
             if (
@@ -577,7 +634,7 @@ def analyze_documentation_coverage(
         })
         class_target = (
             section_paths[0]
-            if class_status == "documented"
+            if len(section_paths) == 1 and class_status in {"documented", "missing"}
             else None
             if class_status == "ambiguous"
             else default_target
@@ -639,7 +696,7 @@ def analyze_documentation_coverage(
                     [],
                     []
                 )
-            elif class_status == "missing":
+            elif class_status == "missing" and not sections:
                 method_status, method_paths, matching_headings = (
                     "missing",
                     [],
@@ -731,7 +788,7 @@ def analyze_documentation_coverage(
                 constructor_status, constructor_paths, matching_headings = (
                     "unsupported", [], []
                 )
-            elif class_status == "missing":
+            elif class_status == "missing" and not sections:
                 constructor_status, constructor_paths, matching_headings = (
                     "missing", [], []
                 )
@@ -815,8 +872,10 @@ def analyze_documentation_coverage(
             "source_file": source_file,
             "package": file_info.get("package"),
             "class": class_name,
+            "comment": class_info.get("comment"),
             "coverage": class_status,
             "documentation_file": class_target,
+            "mapping_files": section_paths,
             "methods": method_results,
             "constructors": constructor_results,
             "symbol_identity": class_info.get("symbol_identity"),

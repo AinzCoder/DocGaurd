@@ -47,6 +47,7 @@ def _serialize_class(class_info, source_file: str, package: str | None) -> dict:
             "body_available": method.body is not None,
             "body_preview": _body_preview(method.body),
             "comment": method.comment,
+            "parameter_descriptions": method.parameter_descriptions,
             "start_line": method.start_line,
             "end_line": method.end_line,
             "symbol_identity": symbol_identity(
@@ -77,6 +78,7 @@ def _serialize_class(class_info, source_file: str, package: str | None) -> dict:
             "body_available": constructor.body is not None,
             "body_preview": _body_preview(constructor.body),
             "comment": constructor.comment,
+            "parameter_descriptions": constructor.parameter_descriptions,
             "start_line": constructor.start_line,
             "end_line": constructor.end_line,
             "modifiers": constructor.modifiers,

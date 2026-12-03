@@ -120,6 +120,19 @@ export async function generateFullDocumentation(
   return data;
 }
 
+export async function getGroqCapacity(
+  signal?: AbortSignal
+): Promise<{ waiting: boolean }> {
+  const { data } = await apiClient.get<{ waiting: boolean }>(
+    "/documentation/generation/capacity",
+    { signal }
+  );
+  if (typeof data?.waiting !== "boolean") {
+    throw new Error("The backend returned an invalid capacity status.");
+  }
+  return data;
+}
+
 export async function getGeneration(
   generationId: string,
   signal?: AbortSignal

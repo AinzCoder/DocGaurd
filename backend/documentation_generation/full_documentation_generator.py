@@ -7,20 +7,29 @@ from tree_sitter import Parser
 
 from analyzer.java_analyzer import JAVA_LANGUAGE, source_line_range, source_line_starts
 from analyzer.repository_analyzer import analyze_full_repository
+from approval.generation_markdown import _overview_section, _source_line
+from approval.repository_snapshot import repository_snapshot
 from documentation_analysis.documentation_coverage import (
+    _class_title_matches,
+    _parse_headings,
     analyze_documentation_coverage
 )
-from llm.groq_client import GroqClientError, generate_response, generation_deadline
+from llm.groq_client import (
+    GroqClientError, completion_budget, completion_token_limit,
+    generate_response, generation_deadline
+)
 from llm.markdown_response import normalize_markdown_response
 from rag.indexer import index_repository_documentation
 from rag.repository_context_retriever import retrieve_repository_context
 from timing import timed
 
 
-MAX_METHOD_SOURCE_CHARS = 12000
+MAX_METHOD_SOURCE_CHARS = 10000
 MAX_CLASS_SOURCE_CHARS = 8000
-MAX_RETRIEVED_DOCUMENT_CHARS = 4000
-MAX_OVERVIEW_CONTEXT_CHARS = 12000
+MAX_RETRIEVED_DOCUMENT_CHARS = 2000
+MAX_OVERVIEW_CONTEXT_CHARS = 8000
+MAX_BATCH_SYMBOLS = 3
+MAX_BATCH_INPUT_BYTES = 12000
 CLASS_NODE_TYPES = {
     "class_declaration",
     "interface_declaration",
@@ -43,11 +52,15 @@ def _relative_path(root: Path, relative_path: str) -> Path:
 def _bounded_source(source: str, limit: int) -> tuple[str, bool]:
     if len(source) <= limit:
         return source, True
-    head_length = limit * 2 // 3
-    tail_length = limit - head_length
+    marker = "\n/* ... SOURCE CONTEXT TRUNCATED ... */\n"
+    if limit <= len(marker):
+        return source[:limit], False
+    available = limit - len(marker)
+    head_length = available * 2 // 3
+    tail_length = available - head_length
     return (
         source[:head_length]
-        + "\n/* ... SOURCE CONTEXT TRUNCATED ... */\n"
+        + marker
         + source[-tail_length:],
         False
     )
@@ -209,7 +222,8 @@ def _extract_class_documentation(
     repository_root: Path,
     documentation_file: str | None,
     class_name: str,
-    package_name: str | None
+    package_name: str | None,
+    source_file: str
 ) -> tuple[str, list[dict]]:
     if not documentation_file:
         return "", []
@@ -226,23 +240,18 @@ def _extract_class_documentation(
             "message": str(error)
         }]
 
-    headings = list(re.finditer(
-        r"(?m)^(#{1,6})\s+(.+?)\s*#*\s*$",
-        content
-    ))
-    expected_names = {class_name}
-    if package_name:
-        expected_names.add(f"{package_name}.{class_name}")
+    headings = _parse_headings(content, documentation_file)
     for index, heading in enumerate(headings):
-        title = heading.group(2).strip().replace("`", "")
-        if title not in expected_names:
+        if not _class_title_matches(
+            heading["title"], {"name": class_name, "package": package_name}, source_file
+        ):
             continue
         end = len(content)
         for next_heading in headings[index + 1:]:
-            if len(next_heading.group(1)) <= len(heading.group(1)):
-                end = next_heading.start()
+            if next_heading["level"] <= heading["level"]:
+                end = next_heading["start"]
                 break
-        section = content[heading.start():end].strip()
+        section = content[heading["start"]:end].strip()
         return _bounded_source(
             section,
             MAX_RETRIEVED_DOCUMENT_CHARS
@@ -262,7 +271,8 @@ def _safe_class_documentation(
             repository_root,
             documentation_file,
             class_result.get("class", ""),
-            class_result.get("package")
+            class_result.get("package"),
+            source_file
         )
     except Exception as error:
         context = ""
@@ -331,7 +341,7 @@ def _generation_documentation_context(
         result = retrieve_repository_context(
             repository_path=str(repository_root),
             query=query,
-            top_k=2
+            top_k=1
         )
     except Exception as error:
         result = {
@@ -493,14 +503,32 @@ def _call_model(
     if provider_state and provider_state.get("error"):
         return None, provider_state["error"]
     try:
+        budget = {
+            "class_generation": 384,
+            "method_generation": 640,
+            "constructor_generation": 512,
+            "overview_generation": 640,
+        }.get(stage)
+        try:
+            if budget is None:
+                response = generate_response(prompt)
+            else:
+                with completion_budget(budget):
+                    response = generate_response(prompt)
+        except GroqClientError as error:
+            if (error.category != "incomplete_response" or budget is None
+                    or completion_token_limit() <= budget):
+                raise
+            response = generate_response(prompt)
         markdown = _validate_model_markdown(
-            generate_response(prompt),
+            response,
             stage,
             expected_heading
         )
     except GroqClientError as error:
         if provider_state is not None:
             provider_state["error"] = error.public_message
+            provider_state["category"] = error.category
         return None, error.public_message
     except ValueError as error:
         return None, str(error)
@@ -525,6 +553,240 @@ def _call_model(
             {"Overview"}
         ), None
     return markdown, None
+
+
+def _batch_prompt(file_info: dict, class_info: dict, jobs: list[dict], context: str) -> str:
+    class_source = next(
+        (job["source"] for job in jobs if job["kind"] == "class"), ""
+    )
+    symbols = []
+    for job in jobs:
+        symbol = {
+            key: job[key]
+            for key in ("id", "kind", "signature", "parameters", "return_type",
+                        "comment", "parameter_descriptions", "source_complete",
+                        "start_line", "end_line")
+        }
+        source = job["source"]
+        symbol["source"] = (
+            "Included verbatim in class_source."
+            if job["kind"] != "class" and source and source in class_source
+            else source
+        )
+        if job["kind"] == "class":
+            symbol["source"] = "See class_source."
+        symbols.append(symbol)
+    evidence = {
+        "source_file": file_info.get("file"),
+        "package": file_info.get("package"),
+        "class": class_info.get("class"),
+        "class_kind": class_info.get("kind", "class"),
+        "class_source": class_source,
+        "documentation_context": context,
+        "symbols": symbols,
+    }
+    return (
+        "Document the requested Java symbols using only the supplied source and "
+        "comments. Existing documentation is context, not proof. Do not invent "
+        "behavior, exceptions, endpoints or business rules; disclose uncertainty "
+        "and incomplete source. For abstract methods describe only the declared "
+        "contract. Respect Java integer overflow. Return only a JSON object with "
+        "a symbols array: each entry must contain the exact requested id and a "
+        "documentation string; no other ids. A class needs a concise description. "
+        "Methods must use **Purpose and behavior**, **Parameters**, **Returns** "
+        "and **Behavior** sections. Constructors must use **Purpose and behavior**, "
+        "**Parameters** and **Behavior**, without returns. Describe every parameter "
+        "as '- name: description'; describe non-void returns. Mention exceptions only when "
+        "the source explicitly declares, throws, or catches them. Do not include symbol headings.\n"
+        "BATCH_INPUT_JSON:\n"
+        + json.dumps(evidence, ensure_ascii=True, separators=(",", ":"))
+    )
+
+
+def _batch_documentation(job: dict, text: object) -> str:
+    if not isinstance(text, str):
+        raise ValueError("Batch symbol documentation must be a string.")
+    stage = f"{job['kind']}_generation"
+    markdown = _validate_model_markdown(text, stage, job["signature"])
+    if job["kind"] != "class":
+        sections = _symbol_sections(markdown)
+        if not sections.get("purpose and behavior") or not sections.get("behavior"):
+            raise ValueError("Batch symbol is missing a description or behavior.")
+        descriptions = _parameter_descriptions(sections.get("parameters", ""))
+        for parameter in job["parameters"]:
+            name = parameter.get("name")
+            if name and not (descriptions.get(name) or job["parameter_descriptions"].get(name)):
+                raise ValueError(f"Batch symbol is missing parameter description: {name}.")
+        return_type = job["return_type"]
+        if (job["kind"] == "method" and return_type
+                and return_type.strip().lower() != "void"
+                and not sections.get("returns")):
+            raise ValueError("Batch method is missing its return description.")
+    return _flatten_generated_headings(markdown, {job["signature"]})
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Groq returned duplicate JSON keys.")
+        result[key] = value
+    return result
+
+
+def _batch_completion_budget(jobs: list[dict]) -> int:
+    return max(512, 128 + sum(
+        (200 if job["kind"] == "class" else 250)
+        + min(200, 40 * len(job["parameters"]))
+        + (20 if job["kind"] == "method" and job["return_type"]
+           and job["return_type"].strip().lower() != "void" else 0)
+        for job in jobs
+    ))
+
+
+def _call_batch(prompt_factory, jobs: list[dict], provider_state: dict) -> dict:
+    pending = {job["id"]: job for job in jobs}
+    results = {}
+    last_error = "Groq returned incomplete batch documentation."
+    for _ in range(2):
+        if not pending or provider_state.get("error"):
+            break
+        try:
+            with completion_budget(_batch_completion_budget(list(pending.values()))):
+                raw = generate_response(prompt_factory(list(pending.values())))
+            response = json.loads(raw, object_pairs_hook=_unique_json_object)
+            entries = response.get("symbols") if isinstance(response, dict) and set(response) == {"symbols"} else None
+            if not isinstance(entries, list):
+                raise ValueError("Groq returned an invalid batch response.")
+            if any(not isinstance(entry, dict) or set(entry) != {"id", "documentation"} for entry in entries):
+                raise ValueError("Groq returned an invalid batch symbol.")
+            ids = [entry.get("id") if isinstance(entry, dict) else None for entry in entries]
+            if (any(not isinstance(item, str) or item not in pending for item in ids)
+                    or len(ids) != len(set(ids))):
+                raise ValueError("Groq returned unexpected or duplicate batch identifiers.")
+            for entry in entries:
+                symbol_id = entry["id"]
+                try:
+                    documentation = _batch_documentation(pending[symbol_id], entry.get("documentation"))
+                except ValueError as error:
+                    last_error = str(error)
+                    continue
+                results[symbol_id] = (documentation, None)
+            for symbol_id in results:
+                pending.pop(symbol_id, None)
+        except GroqClientError as error:
+            if error.category in {"incomplete_response", "request_too_large"} and len(pending) > 1:
+                remaining = list(pending.values())
+                middle = len(remaining) // 2
+                for portion in (remaining[:middle], remaining[middle:]):
+                    results.update(_call_batch(prompt_factory, portion, provider_state))
+                return results
+            provider_state["error"] = error.public_message
+            provider_state["category"] = error.category
+            last_error = error.public_message
+            break
+        except (ValueError, TypeError) as error:
+            last_error = str(error)
+        except Exception as error:
+            last_error = f"Batch model generation failed ({type(error).__name__})."
+            break
+    for symbol_id in pending:
+        results[symbol_id] = (None, provider_state.get("error") or last_error)
+    return results
+
+
+def _class_batches(
+    repository_root: Path, file_info: dict, class_info: dict, class_node: dict | None,
+    source: str, selected_methods: list, include_class: bool, generation_mode: str,
+    retrieval_state: dict, errors: list, provider_state: dict,
+    include_constructors: bool = True
+) -> dict:
+    jobs = []
+
+    def add_job(kind: str, symbol: dict, evidence: str, complete: bool) -> None:
+        signature = class_info.get("class") if kind == "class" else symbol.get("signature")
+        identity = {
+            "source_file": file_info.get("file"),
+            "class": class_info.get("class"),
+            "kind": kind,
+            "signature": signature,
+        }
+        symbol_id = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        jobs.append({
+            "id": symbol_id, "kind": kind, "signature": signature,
+            "parameters": symbol.get("parameters", []),
+            "return_type": symbol.get("return_type"),
+            "comment": symbol.get("comment"),
+            "parameter_descriptions": symbol.get("parameter_descriptions") or {},
+            "source_complete": complete,
+            "start_line": symbol.get("start_line"), "end_line": symbol.get("end_line"),
+            "source": evidence,
+        })
+
+    if include_class and class_node is not None:
+        evidence, complete = _class_implementation_context(source, class_info, class_node)
+        add_job("class", class_info, evidence, complete)
+    for _, method in selected_methods:
+        evidence, complete = _method_source(source, method)
+        if evidence is not None:
+            add_job("method", method, evidence, complete)
+    for constructor in class_info.get("constructors", []) if include_constructors else []:
+        if (constructor.get("coverage") == "missing" or
+                (generation_mode == "full" and constructor.get("coverage") == "documented")):
+            evidence, complete = _method_source(source, constructor)
+            if evidence is not None and not constructor.get("comment"):
+                add_job("constructor", constructor, evidence, complete)
+
+    ids = [job["id"] for job in jobs]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate symbol identities in documentation generation.")
+    batches = []
+    current = []
+    for job in jobs:
+        candidate = current + [job]
+        estimated_bytes = len(_batch_prompt(file_info, class_info, candidate, "").encode("utf-8"))
+        if current and (len(candidate) > MAX_BATCH_SYMBOLS or estimated_bytes > MAX_BATCH_INPUT_BYTES):
+            batches.append(current)
+            current = [job]
+        else:
+            current = candidate
+    if current:
+        batches.append(current)
+
+    results = {}
+    for batch in batches:
+        if len(batch) < 2:
+            continue
+        fallback = _safe_class_documentation(
+            repository_root, class_info.get("documentation_file"), class_info,
+            errors, file_info.get("file")
+        )
+        query = (
+            f"Java {class_info.get('kind', 'class')} {class_info.get('class')}, "
+            f"source file {file_info.get('file')}, symbols "
+            + ", ".join(str(job["signature"]) for job in batch)
+        )
+        context = _generation_documentation_context(repository_root, query, fallback, retrieval_state)
+        pending_batches = [batch]
+        while pending_batches:
+            candidate = pending_batches.pop(0)
+            actual_bytes = len(_batch_prompt(file_info, class_info, candidate, context).encode("utf-8"))
+            if (actual_bytes > MAX_BATCH_INPUT_BYTES
+                    or (len(candidate) > 1 and _batch_completion_budget(candidate) > completion_token_limit())):
+                if len(candidate) == 1:
+                    continue
+                middle = len(candidate) // 2
+                pending_batches[0:0] = [candidate[:middle], candidate[middle:]]
+                continue
+            batch_results = _call_batch(
+                lambda pending: _batch_prompt(file_info, class_info, pending, context),
+                candidate, provider_state
+            )
+            for job in candidate:
+                results[(job["kind"], job["signature"])] = batch_results[job["id"]]
+    return results
 
 
 def _class_identity(file_info: dict, class_info: dict) -> str:
@@ -559,7 +821,8 @@ clearly instead of guessing. Return only a concise class description without
 a class heading.
 
 Package: {file_info.get('package') or 'not declared'}
-Class: {class_info.get('name')}
+Class: {class_info.get('class') or class_info.get('name')}
+Declaration kind: {class_info.get('kind', 'class')}
 Source file: {file_info.get('file')}
 Class source lines: {class_info.get('start_line')}–{class_info.get('end_line')}
 Class source context complete: {source_complete}
@@ -607,8 +870,10 @@ Return the section body only, without a method heading or source heading.
 Use these exact labels: **Purpose and behavior**, **Parameters**,
 **Returns**, and **Behavior**. Include an **Exceptions** section only when
 the included source explicitly declares, throws, or catches exceptions.
+For each parameter use a separate bullet in the form `- name: description`.
 Include a short bullet under Parameters and Returns even when the method has
-no parameters or returns void.
+no parameters or returns void. For abstract methods, describe only the
+declared contract and source comments; do not infer an implementation.
 
 Class: {_class_identity(file_info, class_info)}
 Method signature: {method.get('signature')}
@@ -618,10 +883,8 @@ Parameters:
 Source file: {file_info.get('file')}
 Source line range: {method.get('start_line')}–{method.get('end_line')}
 Extracted source comment: {method.get('comment') or 'none'}
+Javadoc parameter descriptions: {method.get('parameter_descriptions') or 'none'}
 Source context completeness: {source_note}
-
-Class context:
-{_signature_context(class_info)}
 
 Existing class documentation context (supporting context, not implementation proof):
 {existing_documentation or '(No matching class documentation.)'}
@@ -655,6 +918,7 @@ and parameter declarations as evidence. Return the section body only, without
 a heading. Use **Purpose and behavior** and **Behavior** labels. Include a
 **Parameters** section only when parameters exist and an **Exceptions**
 section only when directly evidenced by the source.
+For each parameter use a separate bullet in the form `- name: description`.
 
 Class: {_class_identity(file_info, class_info)}
 Constructor signature: {constructor.get('signature')}
@@ -663,6 +927,7 @@ Parameters:
 Source file: {file_info.get('file')}
 Source line range: {constructor.get('start_line')}–{constructor.get('end_line')}
 Extracted source comment: {constructor.get('comment') or 'none'}
+Javadoc parameter descriptions: {constructor.get('parameter_descriptions') or 'none'}
 Source completeness: {completeness}
 Existing documentation context (supporting context, not implementation proof):
 {existing_documentation or '(No matching constructor documentation.)'}
@@ -678,7 +943,8 @@ def _symbol_sections(documentation: str) -> dict[str, str]:
     content = []
     for line in documentation.splitlines():
         match = re.match(
-            r"^\*\*(Purpose and behavior|Parameters|Returns|Behavior|Exceptions)\*\*\s*$",
+            r"^\s*(?:\*\*)?(Purpose and behavior|Parameters|Returns|Behavior|Exceptions)"
+            r"\s*:?(?:\*\*)?:?\s*$",
             line,
             re.I
         )
@@ -699,9 +965,19 @@ def _symbol_sections(documentation: str) -> dict[str, str]:
 def _parameter_descriptions(section: str) -> dict[str, str]:
     descriptions = {}
     for line in section.splitlines():
-        match = re.match(r"^\s*[-*]\s+([A-Za-z_$][\w$]*)\s*:\s*(.*?)\s*$", line)
+        match = re.match(
+            r"^\s*[-*]\s+(?:\*\*)?`?([A-Za-z_$][\w$]*)`?(?:\*\*)?"
+            r"(?:\s*\([^)]*\))?\s*(?::|[-–—])\s*(.*?)\s*$",
+            line
+        )
+        if not match:
+            match = re.match(
+                r"^\s*\|\s*`?([A-Za-z_$][\w$]*)`?\s*\|"
+                r"(?:[^|]*\|)?\s*([^|]+?)\s*\|?\s*$",
+                line
+            )
         if match:
-            descriptions[match.group(1)] = match.group(2)
+            descriptions[match.group(1)] = match.group(2).strip()
     return descriptions
 
 
@@ -713,7 +989,8 @@ def _format_symbol_documentation(
     documentation: str,
     parameters: list[dict],
     return_type: str | None = None,
-    constructor: bool = False
+    constructor: bool = False,
+    javadoc_parameters: dict[str, str] | None = None
 ) -> str:
     sections = _symbol_sections(documentation)
     purpose = sections.get("purpose and behavior", "").strip()
@@ -742,7 +1019,9 @@ def _format_symbol_documentation(
                     _markdown_cell(str(parameter.get("name") or "?")),
                     _markdown_cell(str(parameter.get("type") or "?")),
                     _markdown_cell(
-                        descriptions.get(parameter.get("name"), "Not provided.")
+                        (javadoc_parameters or {}).get(parameter.get("name"))
+                        or descriptions.get(parameter.get("name"))
+                        or "Description unavailable."
                     )
                 ))
                 + " |"
@@ -756,6 +1035,12 @@ def _format_symbol_documentation(
                 "",
                 return_description
             ).strip()
+            return_description = re.sub(
+                r"^(?:\*\*)?`?" + re.escape(return_type.strip())
+                + r"`?(?:\*\*)?\s*(?::|[-–—])\s*",
+                "",
+                return_description
+            )
         rendered.extend([
             "",
             "**Returns**",
@@ -1114,8 +1399,7 @@ def _render_markdown(
                     class_item["description"].strip(),
                     "",
                     "**Source**",
-                    f"- `{source_file}` lines "
-                    f"{class_item.get('start_line')}–{class_item.get('end_line')}"
+                    _source_line(class_item)
                 ])
             else:
                 lines.append(
@@ -1143,8 +1427,7 @@ def _render_markdown(
                     constructor["documentation"].strip(),
                     "",
                     "**Source**",
-                    f"- `{source_file}` lines "
-                    f"{constructor.get('start_line')}–{constructor.get('end_line')}"
+                    _source_line(constructor)
                 ])
 
             for method in sorted(
@@ -1167,8 +1450,7 @@ def _render_markdown(
                     method["documentation"].strip(),
                     "",
                     "**Source**",
-                    f"- `{source_file}` lines "
-                    f"{method.get('start_line')}–{method.get('end_line')}"
+                    _source_line(method)
                 ])
                 if not method.get("source_context_complete", True):
                     lines.append(
@@ -1187,13 +1469,20 @@ def generate_full_documentation(
     repository_path: str,
     target_documentation_file: str | None = None,
     include_repository_overview: bool = True,
-    max_methods: int | None = None
+    max_methods: int | None = None,
+    generation_mode: str = "missing"
 ) -> dict:
     repository_root = Path(repository_path).expanduser().resolve()
     if not repository_root.exists():
         raise FileNotFoundError("Repository path does not exist.")
     if not repository_root.is_dir():
         raise NotADirectoryError("Repository path must be a directory.")
+    if generation_mode not in {"full", "missing"}:
+        raise ValueError("generation_mode must be 'full' or 'missing'.")
+    if max_methods is not None and max_methods <= 0:
+        raise ValueError("max_methods must be positive.")
+
+    initial_snapshot = repository_snapshot(repository_root)
 
     full_analysis = analyze_full_repository(str(repository_root))
     for file_info in full_analysis.get("files", []):
@@ -1214,12 +1503,17 @@ def generate_full_documentation(
     target_path = _relative_path(repository_root, documentation_target)
     if target_path.suffix.lower() != ".md":
         raise ValueError("target_documentation_file must have a .md extension.")
+    documentation_target = target_path.relative_to(repository_root).as_posix()
     if target_path.exists():
+        target_bytes = target_path.read_bytes()
         target_hash_at_generation = hashlib.sha256(
-            target_path.read_bytes()
+            target_bytes
         ).hexdigest()
+        _, has_existing_overview = _overview_section(target_bytes.decode("utf-8"))
     else:
         target_hash_at_generation = "__missing__"
+        has_existing_overview = False
+    generate_overview = include_repository_overview and not has_existing_overview
 
     errors = [
         *full_analysis.get("errors", []),
@@ -1230,10 +1524,45 @@ def generate_full_documentation(
         "file": item.get("source_file"),
         "message": (
             f"{item.get('class')} has {item.get('coverage')} documentation "
-            "mapping; generation was skipped to avoid duplicating uncertain content."
+            f"mapping in {', '.join(item.get('mapping_files', [])) or 'unresolved files'}; "
+            "clarify the destination before generating documentation for this class."
         )
     } for item in coverage.get("classes", [])
         if item.get("coverage") in {"ambiguous", "unsupported"})
+
+    eligible_classes = []
+    for item in coverage.get("classes", []):
+        mapped = [path.replace("\\", "/") for path in item.get("mapping_files", [])]
+        if item.get("coverage") in {"ambiguous", "unsupported"}:
+            continue
+        if mapped and documentation_target not in mapped:
+            needs_update = generation_mode == "full" or item.get("coverage") == "missing" or any(
+                symbol.get("coverage") == "missing"
+                for symbol in item.get("methods", []) + item.get("constructors", [])
+            )
+            if needs_update:
+                errors.append({
+                    "stage": "target_selection",
+                    "file": item.get("source_file"),
+                    "class": item.get("class"),
+                    "message": (
+                        f"Class {item.get('class')} is documented in {mapped[0]}; "
+                        "select that target explicitly to update it."
+                    )
+                })
+            continue
+        eligible_classes.append(item)
+        for symbol in item.get("methods", []) + item.get("constructors", []):
+            if symbol.get("coverage") in {"ambiguous", "unsupported"}:
+                errors.append({
+                    "stage": "documentation_coverage",
+                    "file": item.get("source_file"),
+                    "class": item.get("class"),
+                    "message": (
+                        f"{symbol.get('signature')} has {symbol.get('coverage')} "
+                        "documentation mapping; clarify its existing section."
+                    )
+                })
 
     generated_classes = []
     generated_methods = []
@@ -1267,7 +1596,9 @@ def generate_full_documentation(
 
     for class_result in coverage.get("classes", []):
         for method in class_result.get("methods", []):
-            if method.get("coverage") == "documented":
+            if method.get("coverage") == "documented" and (
+                generation_mode == "missing" or class_result not in eligible_classes
+            ):
                 skipped_documented_methods.append({
                     "source_file": class_result.get("source_file"),
                     "class": class_result.get("class"),
@@ -1275,7 +1606,9 @@ def generate_full_documentation(
                     "documentation_file": method.get("documentation_file")
                 })
         for constructor in class_result.get("constructors", []):
-            if constructor.get("coverage") == "documented":
+            if constructor.get("coverage") == "documented" and (
+                generation_mode == "missing" or class_result not in eligible_classes
+            ):
                 skipped_documented_constructors.append({
                     "source_file": class_result.get("source_file"),
                     "class": class_result.get("class"),
@@ -1285,10 +1618,12 @@ def generate_full_documentation(
 
     missing_methods = [
         (class_result, method)
-        for class_result in coverage.get("classes", [])
+        for class_result in eligible_classes
         if class_result.get("coverage") not in {"ambiguous", "unsupported"}
         for method in class_result.get("methods", [])
-        if method.get("coverage") == "missing"
+        if method.get("coverage") == "missing" or (
+            generation_mode == "full" and method.get("coverage") == "documented"
+        )
     ]
     selected_methods = missing_methods
     if max_methods is not None:
@@ -1298,17 +1633,66 @@ def generate_full_documentation(
                 "stage": "method_limit",
                 "file": None,
                 "message": (
-                    f"Generated {len(selected_methods)} of "
-                    f"{len(missing_methods)} missing methods because "
+                    f"Selected {len(selected_methods)} of "
+                    f"{len(missing_methods)} eligible methods because "
                     "max_methods was reached."
                 )
             })
 
-    missing_classes = [
+    all_requested_classes = [
         class_result
-        for class_result in coverage.get("classes", [])
-        if class_result.get("coverage") == "missing"
+        for class_result in eligible_classes
+        if class_result.get("coverage") == "missing" or (
+            generation_mode == "full" and class_result.get("coverage") == "documented"
+        )
     ]
+
+    selected_class_keys = {
+        (item.get("source_file"), item.get("class"))
+        for item, _ in selected_methods
+    }
+    missing_classes = [
+        item for item in all_requested_classes
+        if max_methods is None
+        or (item.get("source_file"), item.get("class")) in selected_class_keys
+    ]
+    requested_constructors = [
+        (item, constructor)
+        for item in eligible_classes
+        for constructor in item.get("constructors", [])
+        if constructor.get("coverage") == "missing" or (
+            generation_mode == "full" and constructor.get("coverage") == "documented"
+        )
+    ]
+    selected_constructors = requested_constructors if max_methods is None else []
+    deferred_classes = len(all_requested_classes) - len(missing_classes)
+    deferred_methods = len(missing_methods) - len(selected_methods)
+    deferred_constructors = len(requested_constructors) - len(selected_constructors)
+    full_source_files = {
+        item["file"] for item in full_analysis.get("files", [])
+        if generation_mode == "full" and item.get("file")
+        and not any(error.get("file") == item["file"] for error in full_analysis.get("errors", []))
+    }
+    scoped_source_files = (
+        full_source_files if max_methods is None
+        else full_source_files.intersection(key[0] for key in selected_class_keys)
+    )
+    selected_source_files = set(scoped_source_files)
+    selected_source_files.update(item.get("source_file") for item in missing_classes)
+    selected_source_files.update(item.get("source_file") for item, _ in selected_methods)
+    selected_source_files.update(item.get("source_file") for item, _ in selected_constructors)
+    selected_source_files.discard(None)
+    deferred_source_files = len(full_source_files - scoped_source_files)
+    if deferred_classes or deferred_constructors or deferred_source_files:
+        errors.append({
+            "stage": "scope_limit",
+            "file": None,
+            "message": (
+                f"Deferred {deferred_classes} class descriptions and "
+                f"{deferred_constructors} constructors for the bounded method scope; "
+                f"{deferred_source_files} source files are outside it."
+            )
+        })
 
     missing_class_keys = {
         (item.get("source_file"), item.get("class"))
@@ -1320,6 +1704,62 @@ def generate_full_documentation(
             (class_result.get("source_file"), class_result.get("class")),
             []
         ).append((class_result, method))
+
+    jobs_by_class = {}
+    for item in missing_classes:
+        key = (item.get("source_file"), item.get("class"))
+        jobs_by_class[key] = jobs_by_class.get(key, 0) + 1
+    for item, _ in selected_methods:
+        key = (item.get("source_file"), item.get("class"))
+        jobs_by_class[key] = jobs_by_class.get(key, 0) + 1
+    for item, constructor in selected_constructors:
+        if not constructor.get("comment"):
+            key = (item.get("source_file"), item.get("class"))
+            jobs_by_class[key] = jobs_by_class.get(key, 0) + 1
+    overview_requests = int(generate_overview and bool(full_analysis.get("files")))
+    minimum_batches = sum((count + MAX_BATCH_SYMBOLS - 1) // MAX_BATCH_SYMBOLS for count in jobs_by_class.values())
+    maximum_batches = sum(jobs_by_class.values())
+    minimum_requests = minimum_batches + overview_requests
+    maximum_requests = maximum_batches + overview_requests
+    completion_limit = completion_token_limit() if maximum_requests else 0
+    completion_estimate = (
+        len(missing_classes) * min(384, completion_limit)
+        + len(selected_methods) * min(640, completion_limit)
+        + sum(not constructor.get("comment") for _, constructor in selected_constructors) * min(512, completion_limit)
+        + overview_requests * min(640, completion_limit)
+    )
+    estimated_input = overview_requests * 50000
+    for (source_file, _), count in jobs_by_class.items():
+        try:
+            source_size = _relative_path(repository_root, source_file).stat().st_size
+        except (OSError, ValueError, TypeError) as error:
+            errors.append({"stage": "planning", "file": source_file, "message": str(error)})
+            continue
+        estimated_input += count * (50000 + source_size * 8)
+    generation_plan = {
+        "selected": {
+            "classes": len(missing_classes), "methods": len(selected_methods),
+            "constructors": len(selected_constructors),
+            "source_files": len(selected_source_files)
+        },
+        "deferred": {
+            "classes": deferred_classes, "methods": deferred_methods,
+            "constructors": deferred_constructors,
+            "source_files": deferred_source_files
+        },
+        "overview": (
+            "not_requested" if not include_repository_overview
+            else "reused" if has_existing_overview else "generate"
+        ),
+        "estimated_symbol_batches": {"minimum": minimum_batches, "maximum": maximum_batches},
+        "estimated_primary_requests": {"minimum": minimum_requests, "maximum": maximum_requests},
+        "estimated_input_tokens_conservative": estimated_input,
+        "estimated_completion_tokens_maximum": completion_estimate,
+        "estimate_notes": (
+            "Conservative byte-based estimates, not actual token usage; requests exclude retries. "
+            "Batch splits and source errors can change request counts."
+        )
+    }
 
     for file_info in full_analysis.get("files", []):
         source_file = file_info.get("file")
@@ -1353,7 +1793,27 @@ def generate_full_documentation(
                 class_result["start_line"] = class_node["start_line"]
                 class_result["end_line"] = class_node["end_line"]
             generated_description = None
+            if class_result not in eligible_classes:
+                if generate_overview:
+                    implementation_evidence = _class_implementation_evidence(source, class_result)
+                    if (
+                        implementation_evidence != "(No method implementation evidence was extracted.)"
+                        or class_result.get("comment")
+                    ):
+                        class_summaries.append({
+                            "identity": _class_identity(file_info, class_result),
+                            "summary": class_result.get("comment") or "Source evidence is provided below.",
+                            "evidence": f"{_signature_context(class_result)}\n{implementation_evidence}"
+                        })
+                continue
 
+            batch_results = _class_batches(
+                repository_root, file_info, class_result, class_node, source,
+                selected_methods_by_class.get(class_key, []),
+                class_key in missing_class_keys, generation_mode,
+                retrieval_state, errors, provider_state,
+                include_constructors=max_methods is None
+            )
             if class_key in missing_class_keys:
                 if class_node is None:
                     errors.append({
@@ -1366,22 +1826,6 @@ def generate_full_documentation(
                         )
                     })
                 else:
-                    existing_docs = _safe_class_documentation(
-                        repository_root,
-                        class_result.get("documentation_file"),
-                        class_result,
-                        errors,
-                        source_file
-                    )
-                    existing_docs = _generation_documentation_context(
-                        repository_root,
-                        (
-                            f"Java class {class_name}, source file "
-                            f"{source_file}, full documentation generation"
-                        ),
-                        existing_docs,
-                        retrieval_state
-                    )
                     class_context, class_context_complete = (
                         _class_implementation_context(
                             source,
@@ -1389,74 +1833,58 @@ def generate_full_documentation(
                             class_node
                         )
                     )
-                    if (
-                        class_context.strip()
-                        == class_node.get("declaration", "").strip()
-                        and not class_result.get("comment")
-                    ):
-                        errors.append({
-                            "stage": "class_context",
-                            "file": source_file,
-                            "class": class_name,
-                            "message": (
-                                "No extracted method implementation or "
-                                "class comment provides evidence for class "
-                                "documentation."
-                            )
-                        })
+                    batch_key = ("class", class_name)
+                    if batch_key in batch_results:
+                        generated_description, error_message = batch_results[batch_key]
                     else:
+                        existing_docs = _safe_class_documentation(
+                            repository_root, class_result.get("documentation_file"),
+                            class_result, errors, source_file
+                        )
+                        existing_docs = _generation_documentation_context(
+                            repository_root,
+                            f"Java class {class_name}, source file {source_file}, full documentation generation",
+                            existing_docs, retrieval_state
+                        )
                         prompt = _class_prompt(
-                            file_info,
-                            class_result,
-                            class_context,
-                            existing_docs,
+                            file_info, class_result, class_context, existing_docs,
                             class_context_complete
                         )
                         generated_description, error_message = _call_model(
-                            prompt,
-                            "class_generation",
-                            class_name,
-                            provider_state
+                            prompt, "class_generation", class_name, provider_state
                         )
-                        if error_message:
+                    if error_message:
+                        errors.append({
+                            "stage": "class_generation",
+                            "file": source_file,
+                            "class": class_name,
+                            "message": error_message
+                        })
+                        generated_description = None
+                    else:
+                        generated_classes.append({
+                            "source_file": source_file,
+                            "package": class_result.get("package"),
+                            "class": class_name,
+                            "kind": class_result.get("kind", "class"),
+                            "identity": _class_identity(file_info, class_result),
+                            "symbol_identity": class_result.get("symbol_identity"),
+                            "description": generated_description,
+                            "coverage": class_result.get("coverage"),
+                            "start_line": class_node["start_line"],
+                            "end_line": class_node["end_line"],
+                            "source_context_complete": class_context_complete
+                        })
+                        if not class_context_complete:
                             errors.append({
-                                "stage": "class_generation",
+                                "stage": "class_context",
                                 "file": source_file,
                                 "class": class_name,
-                                "message": error_message
-                            })
-                            generated_description = None
-                        else:
-                            generated_classes.append({
-                                "source_file": source_file,
-                                "package": class_result.get("package"),
-                                "class": class_name,
-                                "kind": class_result.get("kind", "class"),
-                                "identity": _class_identity(
-                                    file_info,
-                                    class_result
-                                ),
-                                "symbol_identity": class_result.get(
-                                    "symbol_identity"
-                                ),
-                                "description": generated_description,
-                                "start_line": class_node["start_line"],
-                                "end_line": class_node["end_line"],
-                                "source_context_complete": (
-                                    class_context_complete
+                                "message": (
+                                    "Class source context was truncated; "
+                                    "generated class description requires review."
                                 )
                             })
-                            if not class_context_complete:
-                                errors.append({
-                                    "stage": "class_context",
-                                    "file": source_file,
-                                    "class": class_name,
-                                    "message": (
-                                        "Class source context was "
-                                        "truncated; generated class "
-                                        "description requires review."
-                                    )
-                                })
 
             for selected_class, method in selected_methods_by_class.get(
                 class_key,
@@ -1479,40 +1907,29 @@ def generate_full_documentation(
                     })
                     continue
 
-                existing_docs = _safe_class_documentation(
-                    repository_root,
-                    selected_class.get("documentation_file"),
-                    selected_class,
-                    errors,
-                    source_file
-                )
-                existing_docs = _generation_documentation_context(
-                    repository_root,
-                    (
-                        f"Java class {class_name}, method "
-                        f"{method.get('signature')}, source file "
-                        f"{source_file}, documentation for a source change"
-                    ),
-                    existing_docs,
-                    retrieval_state
-                )
-                prompt = _method_prompt(
-                    file_info,
-                    selected_class,
-                    method,
-                    method_source,
-                    source_complete,
-                    existing_docs
-                )
-                documentation, error_message = _call_model(
-                    prompt,
-                    "method_generation",
-                    f"{method.get('name')}({', '.join(
-                        item.get('type') or '?'
-                        for item in method.get('parameters', [])
-                    )})",
-                    provider_state
-                )
+                batch_key = ("method", method.get("signature"))
+                if batch_key in batch_results:
+                    documentation, error_message = batch_results[batch_key]
+                else:
+                    existing_docs = _safe_class_documentation(
+                        repository_root, selected_class.get("documentation_file"),
+                        selected_class, errors, source_file
+                    )
+                    existing_docs = _generation_documentation_context(
+                        repository_root,
+                        f"Java class {class_name}, method {method.get('signature')}, "
+                        f"source file {source_file}, documentation for a source change",
+                        existing_docs, retrieval_state
+                    )
+                    prompt = _method_prompt(
+                        file_info, selected_class, method, method_source,
+                        source_complete, existing_docs
+                    )
+                    documentation, error_message = _call_model(
+                        prompt, "method_generation",
+                        f"{method.get('name')}({', '.join(item.get('type') or '?' for item in method.get('parameters', []))})",
+                        provider_state
+                    )
                 if error_message:
                     errors.append({
                         "stage": "method_generation",
@@ -1530,11 +1947,13 @@ def generate_full_documentation(
                     "signature": method.get("signature"),
                     "method": method.get("name"),
                     "return_type": method.get("return_type"),
+                    "coverage": method.get("coverage"),
                     "parameters": method.get("parameters", []),
                     "documentation": _format_symbol_documentation(
                         documentation,
                         method.get("parameters", []),
-                        method.get("return_type")
+                        method.get("return_type"),
+                        javadoc_parameters=method.get("parameter_descriptions")
                     ),
                     "start_line": method.get("start_line"),
                     "end_line": method.get("end_line"),
@@ -1560,8 +1979,10 @@ def generate_full_documentation(
                         )
                     })
 
-            for constructor in class_result.get("constructors", []):
-                if constructor.get("coverage") != "missing":
+            for constructor in class_result.get("constructors", []) if max_methods is None else []:
+                if constructor.get("coverage") != "missing" and not (
+                    generation_mode == "full" and constructor.get("coverage") == "documented"
+                ):
                     continue
                 constructor_source, source_complete = _method_source(
                     source,
@@ -1582,6 +2003,8 @@ def generate_full_documentation(
                 if constructor.get("comment"):
                     documentation = constructor["comment"]
                     error_message = None
+                elif ("constructor", constructor.get("signature")) in batch_results:
+                    documentation, error_message = batch_results[("constructor", constructor.get("signature"))]
                 else:
                     existing_docs = _safe_class_documentation(
                         repository_root,
@@ -1628,11 +2051,13 @@ def generate_full_documentation(
                     "class": class_name,
                     "name": constructor.get("name"),
                     "signature": constructor.get("signature"),
+                    "coverage": constructor.get("coverage"),
                     "parameters": constructor.get("parameters", []),
                     "documentation": _format_symbol_documentation(
                         documentation,
                         constructor.get("parameters", []),
-                        constructor=True
+                        constructor=True,
+                        javadoc_parameters=constructor.get("parameter_descriptions")
                     ),
                     "start_line": constructor.get("start_line"),
                     "end_line": constructor.get("end_line"),
@@ -1658,31 +2083,32 @@ def generate_full_documentation(
                         )
                     })
 
-            implementation_evidence = _class_implementation_evidence(
-                source,
-                class_result
-            )
-            has_implementation_evidence = (
-                implementation_evidence
-                != "(No method implementation evidence was extracted.)"
-            )
-            if has_implementation_evidence or class_result.get("comment"):
-                class_summaries.append({
-                    "identity": _class_identity(file_info, class_result),
-                    "summary": (
-                        generated_description
-                        or class_result.get("comment")
-                        or "Implementation evidence is provided below."
-                    ),
-                    "evidence": (
-                        f"{_signature_context(class_result)}\n"
-                        f"Implementation evidence:\n"
-                        f"{implementation_evidence}"
-                    )
-                })
+            if generate_overview:
+                implementation_evidence = _class_implementation_evidence(
+                    source,
+                    class_result
+                )
+                has_implementation_evidence = (
+                    implementation_evidence
+                    != "(No method implementation evidence was extracted.)"
+                )
+                if has_implementation_evidence or class_result.get("comment"):
+                    class_summaries.append({
+                        "identity": _class_identity(file_info, class_result),
+                        "summary": (
+                            generated_description
+                            or class_result.get("comment")
+                            or "Implementation evidence is provided below."
+                        ),
+                        "evidence": (
+                            f"{_signature_context(class_result)}\n"
+                            f"Implementation evidence:\n"
+                            f"{implementation_evidence}"
+                        )
+                    })
 
     overview = None
-    if include_repository_overview:
+    if generate_overview:
         if class_summaries:
             overview, overview_error = _call_model(
                 _overview_prompt(class_summaries),
@@ -1695,6 +2121,8 @@ def generate_full_documentation(
                     "file": None,
                     "message": overview_error
                 })
+        elif generation_mode == "full" and full_analysis.get("files") and not full_analysis.get("errors"):
+            overview = "The Java source files in this repository are listed below."
         else:
             errors.append({
                 "stage": "overview_generation",
@@ -1720,7 +2148,7 @@ def generate_full_documentation(
     )
     if (
         no_missing_documentation
-        and not include_repository_overview
+        and not generate_overview
         and not has_generated_content
         and not has_generation_errors
     ):
@@ -1765,6 +2193,9 @@ def generate_full_documentation(
             generation_status = "failed"
             generated_markdown = None
 
+    if repository_snapshot(repository_root) != initial_snapshot:
+        raise ValueError("Repository changed during generation; request a fresh preview.")
+
     return {
         "repository": full_analysis.get("repository"),
         "documentation_target": documentation_target,
@@ -1776,9 +2207,36 @@ def generate_full_documentation(
         "skipped_documented_constructors": skipped_documented_constructors,
         "repository_overview": overview,
         "errors": errors,
+        "provider_error": (
+            {"category": provider_state["category"], "message": provider_state["error"]}
+            if provider_state.get("category") else None
+        ),
         "generation_status": generation_status,
         "source_hashes": source_hashes,
         "target_hash_at_generation": target_hash_at_generation,
+        "repository_snapshot": initial_snapshot,
+        "generation_mode": generation_mode,
+        "generation_plan": generation_plan,
+        "target_classes": [
+            {
+                key: item.get(key)
+                for key in ("source_file", "package", "class", "kind", "mapping_files", "symbol_identity")
+            }
+            for item in eligible_classes
+            if max_methods is None or (item.get("source_file"), item.get("class")) in selected_class_keys
+            if item.get("mapping_files") or any(
+                generated.get("source_file") == item.get("source_file")
+                and generated.get("class") == item.get("class")
+                for generated in generated_classes + generated_methods + generated_constructors
+            )
+        ],
+        "target_source_files": [
+            {"source_file": item["file"], "package": item.get("package")}
+            for item in full_analysis.get("files", [])
+            if generation_mode == "full" and item.get("file")
+            and (max_methods is None or any(key[0] == item.get("file") for key in selected_class_keys))
+            and not any(error.get("file") == item["file"] for error in full_analysis.get("errors", []))
+        ],
         "ambiguous_documentation_mappings": coverage.get(
             "ambiguous_mappings",
             []

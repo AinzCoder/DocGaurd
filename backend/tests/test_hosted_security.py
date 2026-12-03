@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app import main, security
 from approval.generation_store import create_pending_record
+from approval.repository_snapshot import repository_snapshot
 from rag import documentation_generator, indexer, repository_context_retriever, vector_store
 from repository_identity import get_repository_identity
 from test_repository_scoped_rag import FakeCollection
@@ -163,6 +164,7 @@ def test_approval_and_history_require_workspace_owner(hosted):
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source_hashes": {},
         "target_hash_before": "__missing__",
+        "repository_snapshot": repository_snapshot(path),
     }
     create_pending_record(main.GENERATION_STORE_PATH, record)
     bob = headers(key, sub="bob")
@@ -193,6 +195,10 @@ def test_hosted_generation_and_approval_share_workspace(hosted, monkeypatch):
             "documentation_target": "README.md",
             "source_hashes": {},
             "errors": [],
+            "generation_mode": kwargs["generation_mode"],
+            "repository_snapshot": repository_snapshot(path),
+            "target_classes": [],
+            "target_source_files": [],
         }
 
     monkeypatch.setattr(main, "generate_full_documentation", generate)

@@ -1,5 +1,6 @@
 from pathlib import Path
 from bisect import bisect_right
+import re
 
 from tree_sitter import Language, Parser
 import tree_sitter_java
@@ -83,6 +84,29 @@ def get_previous_comment(node, source_code):
         return clean_comment(comment)
 
     return None
+
+
+def get_javadoc_parameters(node, source_code):
+    previous = node.prev_sibling
+    if previous is None or previous.type not in {"comment", "block_comment"}:
+        return {}
+    comment = get_node_text(previous, source_code)
+    if not comment.startswith("/**"):
+        return {}
+    lines = re.sub(r"^/\*\*|\*/$", "", comment).splitlines()
+    descriptions = {}
+    current = None
+    for line in lines:
+        text = re.sub(r"^\s*\*?\s?", "", line).strip()
+        match = re.match(r"@param\s+([A-Za-z_$][\w$]*)\s*(.*)", text)
+        if match:
+            current = match.group(1)
+            descriptions[current] = match.group(2).strip()
+        elif text.startswith("@"):
+            current = None
+        elif current and text:
+            descriptions[current] = (descriptions[current] + " " + text).strip()
+    return descriptions
 
 
 def getFieldText(node, fieldName, sourceCode):
@@ -216,7 +240,8 @@ def analyzeClassNode(
                             else None
                         ),
                         start_line=startLine,
-                        end_line=endLine
+                        end_line=endLine,
+                        parameter_descriptions=get_javadoc_parameters(member, sourceCode)
                     )
                 )
             elif member.type in {
@@ -248,7 +273,8 @@ def analyzeClassNode(
                         for child in modifierNode.children
                         if child.type not in {"annotation", "marker_annotation"}
                     ] if modifierNode else [],
-                    compact=compact
+                    compact=compact,
+                    parameter_descriptions=get_javadoc_parameters(member, sourceCode)
                 ))
             elif member.type in {
                 "class_declaration",

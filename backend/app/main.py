@@ -3,9 +3,10 @@ from approval.documentation_updater import update_method_documentation
 from rag.documentation_generator import generate_update_for_change
 from rag.indexer import index_repository_documentation
 from rag.repository_context_retriever import get_repository_index_status
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 from pathlib import Path
+from typing import Literal
 from git import Repo
 from git.exc import GitCommandError
 import uuid
@@ -38,6 +39,10 @@ from approval.generation_workflow import (
     approve_generation,
     reject_generation
 )
+from approval.generation_markdown import (
+    AmbiguousDocumentationMapping,
+    merge_generated_documentation
+)
 
 from change_analysis.change_impact_analyzer import (
     compare_code_models
@@ -48,7 +53,7 @@ from documentation_analysis.documentation_mapper import (
 )
 from repository_identity import get_repository_identity
 from timing import timed
-from llm.groq_client import GroqClientError
+from llm.groq_client import GroqClientError, capacity_waiting
 from app.security import Access, authenticate, list_workspaces, resolve_repository
 
 app = FastAPI(
@@ -80,6 +85,7 @@ class FullDocumentationGenerationRequest(RepositoryRequest):
     target_documentation_file: str | None = None
     include_repository_overview: bool = True
     max_methods: int | None = Field(default=None, gt=0)
+    generation_mode: Literal["full", "missing"] = "missing"
 
 
 class GenerationDecisionRequest(BaseModel):
@@ -591,7 +597,8 @@ def generate_full_documentation_endpoint(
             repository_path=str(repository_path),
             target_documentation_file=request.target_documentation_file,
             include_repository_overview=request.include_repository_overview,
-            max_methods=request.max_methods
+            max_methods=request.max_methods,
+            generation_mode=request.generation_mode
         )
     except FileNotFoundError as error:
         raise HTTPException(
@@ -667,8 +674,31 @@ def generate_full_documentation_endpoint(
         "target_hash_before": result.get(
             "target_hash_at_generation",
             "__missing__"
-        )
+        ),
+        "generation_mode": result["generation_mode"],
+        "generation_plan": result.get("generation_plan"),
+        "repository_snapshot": result["repository_snapshot"],
+        "target_classes": result["target_classes"],
+        "target_source_files": result["target_source_files"]
     }
+    record["preview_format"] = "merged_v1"
+    try:
+        target_path = repository_path / result["documentation_target"]
+        existing_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        record["generated_markdown"] = merge_generated_documentation(existing_content, record)
+    except (AmbiguousDocumentationMapping, ValueError, OSError, UnicodeDecodeError) as error:
+        return _public_workspace_result({
+            **result,
+            "generated_markdown": None,
+            "generation_status": "failed",
+            "errors": [*result.get("errors", []), {
+                "stage": "merge_preview",
+                "file": result["documentation_target"],
+                "message": str(error)
+            }],
+            "generation_id": None,
+            "approval_status": "unavailable"
+        }, workspace)
     try:
         create_pending_record(GENERATION_STORE_PATH, record)
     except ValueError as error:
@@ -681,6 +711,8 @@ def generate_full_documentation_endpoint(
 
     return _public_workspace_result({
         **result,
+        "generated_markdown": record["generated_markdown"],
+        "preview_format": record["preview_format"],
         "generation_id": generationId,
         "approval_status": "pending"
     }, workspace)
@@ -703,10 +735,17 @@ def _authorized_generation(generation_id: str, access: Access) -> dict:
     return record
 
 
+@app.get("/documentation/generation/capacity")
+async def documentation_capacity(response: Response, access: Access = Depends(authenticate)):
+    response.headers["Cache-Control"] = "no-store"
+    return {"waiting": capacity_waiting()}
+
+
 @app.get("/documentation/generation/{generation_id}")
 def get_documentation_generation(generation_id: str, access: Access = Depends(authenticate)):
     record = _authorized_generation(generation_id, access)
     public_record = dict(record)
+    public_record.setdefault("preview_format", "legacy_fragment")
     public_record.pop("repository_path", None)
     if access.mode == "hosted":
         public_record["repository_identity"] = record["workspace_id"]
